@@ -18,9 +18,9 @@ def find_token(project=None, token=None):
         return token
     if os.environ.get("FREESOUND_TOKEN"):
         return os.environ["FREESOUND_TOKEN"].strip()
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from .paths import HOME
     for p in ([os.path.join(project, ".freesound_key")] if project else []) + \
-             [os.path.join(root, ".freesound_key")]:
+             [os.path.join(HOME, ".freesound_key")]:
         if os.path.exists(p):
             return open(p).read().strip()
     return None

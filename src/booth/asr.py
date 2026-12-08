@@ -4,26 +4,27 @@ import json, os, re, subprocess, tempfile, time, urllib.request, uuid
 import numpy as np
 import soundfile as sf
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BIN = os.path.join(ROOT, "result", "bin")
-MODELS = os.path.join(ROOT, "models")
-VAD = "silero-v5.1.2"
+from .paths import ROOT, BIN, MODELS
+from .asr_models import VAD, ALL_MODELS, LIVE_PORT
+# BOOTH_NO_GPU=1: whisper on the CPU (CI runners' virtual GPUs are far slower than their CPUs)
+NO_GPU = ["-ng"] if os.environ.get("BOOTH_NO_GPU") == "1" else []
 # whisper.cpp's own model repos; anything not listed comes from ggerganov/whisper.cpp
 MODEL_URLS = {VAD: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"}
-ALL_MODELS = ("base.en", "small.en", VAD)          # live tracking, offline transcription, VAD
 
 _SKIP = re.compile(r"^[\[(*].*[\])*]$")  # [BLANK_AUDIO], (laughing), *sighs*
 
 
-def model_path(name, log=None):
-    """models/ggml-<name>.bin, downloaded the first time it's needed."""
+def model_path(name, log=None, on_progress=None):
+    """models/ggml-<name>.bin, downloaded the first time it's needed.
+    on_progress(done_bytes, total_bytes) is called while downloading."""
     p = os.path.join(MODELS, f"ggml-{name}.bin")
     if not os.path.exists(p):
         url = MODEL_URLS.get(name, f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{name}.bin")
         os.makedirs(MODELS, exist_ok=True)
         (log or print)(f"downloading whisper model {name} ({url}) …")
         tmp = p + ".part"
-        urllib.request.urlretrieve(url, tmp)
+        hook = (lambda n, bs, total: on_progress(min(n * bs, total), total)) if on_progress else None
+        urllib.request.urlretrieve(url, tmp, reporthook=hook)
         os.replace(tmp, p)
     return p
 
@@ -44,7 +45,7 @@ def transcribe(x, sr, model="small.en", vad=True, threads=8, log=None, on_progre
         out = os.path.join(td, "out")
         cmd = [os.path.join(BIN, "whisper-cli"), "-m", model_path(model), "-f", wav,
                "-ojf", "-of", out, "-ml", "1", "-sow", "--dtw", model,
-               "-t", str(threads), "-np", "-sns", "-pp"]
+               "-t", str(threads), "-np", "-sns", "-pp"] + NO_GPU
         if vad:
             cmd += ["--vad", "-vm", model_path(VAD), "-vsd", "300", "-vp", "120"]
         t = time.time()
@@ -81,11 +82,11 @@ def transcribe(x, sr, model="small.en", vad=True, threads=8, log=None, on_progre
 class LiveServer:
     """Keeps whisper-server warm with a small model for low-latency live tracking."""
 
-    def __init__(self, model="base.en", port=8911, threads=4):
+    def __init__(self, model="base.en", port=LIVE_PORT, threads=4):
         self.port = port
         self.proc = subprocess.Popen(
             [os.path.join(BIN, "whisper-server"), "-m", model_path(model), "--port", str(port),
-             "--host", "127.0.0.1", "-t", str(threads), "-sns", "-nt"],
+             "--host", "127.0.0.1", "-t", str(threads), "-sns", "-nt"] + NO_GPU,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:

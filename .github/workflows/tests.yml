@@ -14,6 +14,9 @@ jobs:
     name: macOS (pipeline + Booth.app)
     runs-on: macos-15
     timeout-minutes: 120
+    env:
+      BOOTH_NO_GPU: "1"            # whisper on the CPU: on the runners' virtual GPU, regression took 30 min
+      BOOTH_REQUIRE_SANDBOX: "1"   # a run that can't sandbox itself fails instead of carrying on
     steps:
       - uses: actions/checkout@v4
       - uses: nixbuild/nix-quick-install-action@v36
@@ -42,6 +45,8 @@ jobs:
         run: ./booth models
       - name: Unit tests
         run: result/bin/python3 -I tests/unit_test.py
+      - name: Sandbox (Seatbelt)
+        run: result/bin/python3 -I tests/sandbox_test.py
       - name: Synthetic project (macOS say)
         run: result/bin/python3 tests/make_synth.py projects/_synth
       - name: Regression (take resolution, mix, master)
@@ -52,11 +57,22 @@ jobs:
         run: DEVELOPER_DIR_XCODE="$(xcode-select -p)" macos/build.sh
       - name: Booth.app selftest
         run: Booth.app/Contents/MacOS/Booth --selftest
+      - name: Package the standalone app
+        run: DEVELOPER_DIR_XCODE="$(xcode-select -p)" macos/package.sh
+      - name: Standalone app (no Nix, App Sandbox)
+        run: macos/test_bundle.sh dist/Booth.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Booth-macos-arm64
+          path: dist/Booth-macos-arm64.zip
+          compression-level: 0     # already a zip
 
   linux:
     name: Linux (pipeline)
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      BOOTH_REQUIRE_SANDBOX: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: nixbuild/nix-quick-install-action@v36
@@ -78,7 +94,9 @@ jobs:
           gc-max-store-size: 1G      # keeps only what `result` needs (it's a GC root)
       - name: Unit tests
         run: result/bin/python3 -I tests/unit_test.py
-      - name: Parse a script
+      - name: Sandbox (Landlock)
+        run: result/bin/python3 -I tests/sandbox_test.py
+      - name: Parse a script (sandboxed CLI)
         run: |
           mkdir -p "$RUNNER_TEMP/p" && cp tests/test_script.md "$RUNNER_TEMP/p/script.md"
           ./booth export-script "$RUNNER_TEMP/p" | result/bin/python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d['items']), 'items,', len(d['words']), 'words'); assert len(d['words']) > 50"

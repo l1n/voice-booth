@@ -17,7 +17,24 @@
             # `future`, which this nixpkgs doesn't support on Python 3.13; the import check still runs.
             (parselmouth.overridePythonAttrs (_: { doCheck = false; nativeCheckInputs = [ ]; }))
           ]);
-        in [ py pkgs.whisper-cpp pkgs.ffmpeg-headless ];
+          # Audio only: Booth uses ffmpeg's built-in audio filters and codecs, plus LAME (MP3
+          # export) and Opus. Dropping the video, TLS and font libraries keeps the app small.
+          ffmpeg = (pkgs.ffmpeg-headless.override {
+            withHeadlessDeps = false;    # off by default: every external codec, TLS, fonts, video
+            buildFfmpeg = true;
+            buildFfprobe = true;
+            buildAvcodec = true;
+            buildAvfilter = true;
+            buildAvformat = true;
+            buildAvutil = true;
+            buildSwresample = true;
+            buildSwscale = true;
+            withSafeBitstreamReader = true;
+            withMp3lame = true;
+            withOpus = true;
+            withZlib = true;
+          }).overrideAttrs { doCheck = false; };   # its tests assume the video helpers
+        in [ py pkgs.whisper-cpp ffmpeg ];
     in {
       devShells = forAll (pkgs: { default = pkgs.mkShell { packages = runtimeFor pkgs; }; });
       # `booth` wrapper runs the in-tree sources (so edits apply without a rebuild).

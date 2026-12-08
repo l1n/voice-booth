@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Build Booth.app next to the repo root with Xcode's Swift toolchain (no Xcode project needed).
+# Build Booth.app with Xcode's Swift toolchain (no Xcode project needed). It runs the pipeline from
+# this checkout; macos/package.sh makes a standalone copy that carries its own runtime.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$HERE")"
-APP="$ROOT/Booth.app"
+APP="${1:-$ROOT/Booth.app}"      # where to build it (default: next to the repo)
 export DEVELOPER_DIR="${DEVELOPER_DIR_XCODE:-/Applications/Xcode.app/Contents/Developer}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

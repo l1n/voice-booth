@@ -19,18 +19,27 @@ pinned Nix runtime.
 
 ## Getting started
 
-You need macOS 14 or later on Apple silicon, [Nix](https://nixos.org/download) with flakes,
-and Xcode (for the Swift compiler).
+Booth needs macOS 14 or later on Apple silicon.
+
+**The app.** `Booth-macos-arm64.zip` (from the latest
+[CI run](https://github.com/l1n/voice-booth/actions/workflows/tests.yml)'s artifacts) holds a
+standalone Booth.app (about 245 MB) that carries its own Python, whisper.cpp and ffmpeg. On first
+launch it downloads the speech models (about 640 MB, once). It's signed ad hoc, not notarized,
+so macOS blocks it the first time: open it, then allow it in System Settings ▸ Privacy &
+Security ▸ Open Anyway. For sound effects, get a free
+[Freesound API key](https://freesound.org/apiv2/apply/) and enter it in Booth ▸ Freesound API Key….
+
+**From source.** You need [Nix](https://nixos.org/download) with flakes and Xcode (for the
+Swift compiler).
 
 ```
-./booth models     # builds the Nix runtime, then downloads the whisper models (~640 MB, once)
-macos/build.sh     # builds Booth.app next to this README
-open Booth.app
+./booth models       # builds the Nix runtime, then downloads the whisper models (~640 MB, once)
+macos/build.sh       # builds Booth.app next to this README, running the pipeline from here
+macos/package.sh     # or: builds the standalone app and its zip in dist/
 ```
 
-The app runs the pipeline through `./booth` in this folder, so keep it here. For sound effects,
-get a free [Freesound API token](https://freesound.org/apiv2/apply/) and put it in
-`.freesound_key` or `$FREESOUND_TOKEN`.
+A Booth.app from `build.sh` runs the pipeline through `./booth` in this folder, so keep it here.
+Its Freesound key goes in `.freesound_key` or `$FREESOUND_TOKEN`.
 
 ## Scripts
 
@@ -82,6 +91,31 @@ M4A, WAV or FLAC, tagged with the title, artist and script writer, with a link t
 **Export Selected Audio…** exports just the words selected in Review. **Import ▸ Audio…**
 adds a recording made elsewhere as a new session.
 
+The standalone app keeps your projects in its library, inside its sandbox container:
+`~/Library/Containers/local.voicebooth.Booth/Data/Documents/Booth`. **Show Project in Finder**
+goes there. Opening a project from somewhere else copies it into the library, and Save As to
+somewhere else saves a copy there.
+
+## Sandboxing
+
+Booth decodes audio it downloads (Freesound clips, releases you make mic profiles from) with ffmpeg and
+libsndfile. If one of those files ever exploited a decoder bug, it should find nothing else of
+yours to read or change.
+
+- **The standalone app** runs in the macOS App Sandbox, and so does everything it starts. It can
+  reach its own container (your library and the speech models), files you pick in an Open or
+  Save panel, the microphone, the network, and its own whisper-server on localhost.
+- **Every `booth` command** locks itself down before it starts work (`src/booth/sandbox.py`),
+  using Landlock on Linux (kernel 5.19+, or 6.7+ for the network rules) and Seatbelt on macOS.
+  Each run can read and write only your library, the models, the temp folder and the paths
+  named on its command line. It can also read its own code and the system, but nothing else in
+  your home folder. It gets the web (ports 80 and 443) only when it has to download something
+  (`new` from a URL, `sfx`, `models`, `profile make` from a URL, or a missing model).
+  `BOOTH_NO_SANDBOX=1` turns this off, and `BOOTH_REQUIRE_SANDBOX=1` makes a missing sandbox
+  an error.
+- The Booth.app that `build.sh` makes isn't sandboxed itself (it runs from your checkout and
+  Nix store), but the pipeline runs it starts are.
+
 ## Sound effects
 
 Cues map to a small set of sound roles (doors and footsteps, clothing, sheets, bed, rain,
@@ -110,19 +144,25 @@ result/bin/python3 tests/make_synth.py projects/_synth    # synthetic sessions (
 ./booth sfx _synth                                        # needs a Freesound token
 result/bin/python3 -I tests/regression.py projects/_synth
 result/bin/python3 -I tests/edits_test.py projects/_synth
+result/bin/python3 -I tests/sandbox_test.py               # the sandbox holds
 Booth.app/Contents/MacOS/Booth --selftest
+macos/test_bundle.sh dist/Booth.app                        # the standalone app, without Nix
 ```
+
+`test_bundle.sh` runs the tests on the standalone app's own runtime, in a sandbox that can't
+read `/nix` or this checkout. It then runs the app's selftest under its App Sandbox.
 
 ## Platforms
 
 Booth.app needs macOS. The pipeline and the terminal recorder (`./booth rec`) use the same
-flake on Linux (x86_64 and aarch64), where CI builds the runtime and runs the unit tests.
+flake on Linux (x86_64 and aarch64), where CI builds the runtime and runs the unit and sandbox
+tests. There's no Windows build. Under WSL it's the Linux one.
 
 ## Layout
 
 ```
 booth, flake.nix   launcher and pinned runtime
-macos/             Booth.app (SwiftUI) and build.sh
+macos/             Booth.app (SwiftUI), build.sh, and package.sh for the standalone app
 src/booth/         the pipeline: script parsing, alignment, SFX, render, profiles, export
 tests/             synthetic project, regression and unit tests
 projects/          your projects (git-ignored)

@@ -14,8 +14,8 @@ import numpy as np
 import soundfile as sf
 
 from .asr import BIN, ROOT
+from .paths import PROFILES
 
-PROFILES = os.path.join(ROOT, "profiles")
 SR = 48000
 BANDS = np.geomspace(40.0, 16000.0, int(round(6 * np.log2(16000 / 40))) + 1)
 MAX_DB = 8.0
@@ -328,6 +328,7 @@ def make(name, src, outro=None, log=print):
             clip[:n] *= np.linspace(0, 1, n)
             clip[-int(0.25 * SR):] *= np.linspace(1, 0, min(len(clip), int(0.25 * SR)))
             op = os.path.join(PROFILES, f"{name}-outro.wav")
+            os.makedirs(PROFILES, exist_ok=True)
             sf.write(op, clip, SR, subtype="PCM_24")
             prof["outro"] = {"file": os.path.basename(op), "src_start": round(se[0], 2),
                              "src_end": round(se[1], 2), "seconds": round(len(clip) / SR, 2)}

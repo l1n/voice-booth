@@ -6,7 +6,7 @@ import Foundation
 /// what the app would have shown. `--write` saves the result as the session's live_align.json.
 enum Replay {
     static func run(args: [String]) -> Bool {
-        let root = AppModel.findRoot()
+        let root = BoothPaths.current.data
         guard let i = args.firstIndex(of: "--replay"), i + 1 < args.count else { return false }
         let proj = args[i + 1]
         let pdir = root.appendingPathComponent("projects/\(proj)")
@@ -15,7 +15,7 @@ enum Replay {
         let sid = (i + 2 < args.count && !args[i + 2].hasPrefix("--")) ? args[i + 2] : (sessions.last ?? "")
         guard let audio = ["caf", "flac", "wav"].map({ pdir.appendingPathComponent("sessions/\(sid)/audio.\($0)") })
                 .first(where: { FileManager.default.fileExists(atPath: $0.path) }) else { print("no session audio"); return false }
-        let (code, out) = SelfTest.sh(root.appendingPathComponent("booth").path, ["export-script", proj], cwd: root)
+        let (code, out) = SelfTest.sh(BoothPaths.current.launcher.path, ["export-script", proj], cwd: root)
         guard code == 0, let d = try? JSONDecoder().decode(ScriptDoc.self, from: Data(out.utf8)) else { print("no script"); return false }
         guard let f = try? AVAudioFile(forReading: audio) else { print("can't read \(audio.path)"); return false }
         let fmt = f.processingFormat
@@ -27,7 +27,7 @@ enum Replay {
         al.beginSession(sid)
         var claps: [(Double, Float, Float)] = []
         rec.onClap = { claps.append((rec.elapsed, rec.lastClapFeatures.over, rec.lastClapFeatures.bright)); al.mark(rec.elapsed, explicit: false) }
-        let ws = WhisperServer(root: root)
+        let ws = WhisperServer()
         do { try ws.start() } catch { print("whisper-server: \(error)"); return false }
         defer { ws.stop() }
         // wait for the model

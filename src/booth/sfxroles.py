@@ -14,7 +14,8 @@ The built-in roles cover everyday foley. Add your own, or override these, in
       "stop":  "the wind dies down"
     }
 
-A rule's `match` is a regex searched in the lower-cased cue; each layer's `rate` is a
+(`sfxroles.local.json` lives with your projects: the repo in a checkout, ~/Documents/Booth for the
+standalone app.) A rule's `match` is a regex searched in the lower-cased cue; each layer's `rate` is a
 number or "tempo" (from words like slow / faster / fast in the cue), and a layer with
 `unless` is left out when that regex also matches. Local rules are tried before the
 built-in ones and the first rule that matches wins. `stop` adds stop markers: a looping
@@ -22,7 +23,7 @@ bed runs until the next cue or a stop marker.
 """
 import json, os, re
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from .paths import HOME
 
 BUILTIN_ROLES = {
     # name        queries (tried in order)                            kind      dur range   maxlen gain_db
@@ -52,7 +53,7 @@ BUILTIN_STOP = r"catching breath|stops moving"
 
 
 def _local():
-    p = os.environ.get("BOOTH_SFXROLES") or os.path.join(ROOT, "sfxroles.local.json")
+    p = os.environ.get("BOOTH_SFXROLES") or os.path.join(HOME, "sfxroles.local.json")
     if not os.path.exists(p):
         return {}
     try:

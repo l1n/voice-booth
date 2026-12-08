@@ -10,8 +10,31 @@ enum SelfTest {
             print((cond ? "  ok   " : "  FAIL ") + name + (detail.isEmpty ? "" : "  — " + detail))
             if !cond { allOK = false }
         }
-        let root = AppModel.findRoot()
-        print("root: \(root.path)")
+        let paths = BoothPaths.current
+        let root = paths.data
+        print("data: \(root.path)\ncode: \(paths.code.path)\nbin:  \(paths.bin.path)\nmodels: \(paths.models.path)")
+        if paths.scratch {
+            // a throwaway library (-dataPath @tmp); test projects can come with the app copy under test
+            let seed = Bundle.main.resourceURL!.appendingPathComponent("test-data/projects")
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: seed.path)) ?? [] {
+                try? FileManager.default.copyItem(at: seed.appendingPathComponent(name),
+                                                  to: paths.projects.appendingPathComponent(name))
+            }
+        }
+        defer { if paths.scratch { try? FileManager.default.removeItem(at: root) } }
+
+        // 0. the sandbox: the standalone app and the tools it starts can't read your files
+        if BoothPaths.sandboxed {
+            let home = String(cString: getpwuid(getuid()).pointee.pw_dir)
+            let appSees = (try? FileManager.default.contentsOfDirectory(atPath: home)) != nil
+            let (lsCode, _) = sh("/bin/ls", [home], cwd: root)
+            let (pyCode, _) = sh(paths.bin.appendingPathComponent("python3").path,
+                                 ["-I", "-c", "import os,sys; os.listdir(sys.argv[1])", home], cwd: root)
+            check("sandbox: neither the app nor its tools can list your home folder",
+                  !appSees && lsCode != 0 && pyCode != 0, "app \(appSees ? "could" : "couldn't"), ls exit \(lsCode), python exit \(pyCode)")
+        } else {
+            print("  (not sandboxed: \(paths.bundled ? "standalone app signed without the sandbox" : "source checkout"))")
+        }
 
         // 1. fuzzy ratio + normalization match the Python side
         let r = fuzzRatio(Array("hello world".utf8), Array("hello wrld".utf8))
@@ -23,10 +46,10 @@ enum SelfTest {
         let sdir = FileManager.default.temporaryDirectory.appendingPathComponent("booth-selftest-script-\(getpid())")
         try? FileManager.default.createDirectory(at: sdir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: sdir) }
-        try? FileManager.default.copyItem(at: root.appendingPathComponent("tests/selftest_script.md"),
+        try? FileManager.default.copyItem(at: paths.code.appendingPathComponent("tests/selftest_script.md"),
                                           to: sdir.appendingPathComponent("script.md"))
         func export(_ p: String) -> (Int32, ScriptDoc?) {
-            let (code, out) = sh(root.appendingPathComponent("booth").path, ["export-script", p], cwd: root)
+            let (code, out) = sh(paths.launcher.path, ["export-script", p], cwd: root)
             return (code, try? JSONDecoder().decode(ScriptDoc.self, from: Data(out.utf8)))
         }
         let (code, doc) = export(sdir.path)
@@ -75,12 +98,12 @@ enum SelfTest {
             check("file envelope (CAF)", fe.map { abs($0.duration - 2.0) < 0.02 && abs($0.peak - 0.3) < 0.01 } ?? false,
                   fe.map { String(format: "%.2f s, peak %.3f", $0.duration, $0.peak) } ?? "unreadable")
             let flac = tmp.appendingPathComponent("audio.flac")
-            sh(root.appendingPathComponent("result/bin/ffmpeg").path, ["-loglevel", "error", "-y", "-i", caf.path, flac.path], cwd: tmp)
+            sh(BoothPaths.current.bin.appendingPathComponent("ffmpeg").path, ["-loglevel", "error", "-y", "-i", caf.path, flac.path], cwd: tmp)
             let ff = Envelope.load(url: flac)
             check("file envelope (FLAC, terminal booth)", ff.map { abs($0.duration - 2.0) < 0.02 && abs($0.peak - 0.3) < 0.01 } ?? false,
                   ff.map { String(format: "%.2f s, peak %.3f", $0.duration, $0.peak) } ?? "unreadable")
             check("level callback", levels == 20, "\(levels)")
-            let py = root.appendingPathComponent("result/bin/python3").path
+            let py = paths.bin.appendingPathComponent("python3").path
             let (pc, po) = sh(py, ["-I", "-c", "import soundfile as sf,sys; x,sr=sf.read(sys.argv[1]); print(sr, len(x)/sr, abs(x).max())", caf.path], cwd: tmp)
             let parts = po.split(separator: " ").compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             let readOK = pc == 0 && parts.count == 3 && parts[0] == 48000 && abs(parts[1] - 2.0) < 0.01
@@ -92,9 +115,9 @@ enum SelfTest {
         // 5. live follow round-trip through a local whisper-server
         let aiff = tmp.appendingPathComponent("s.aiff"), wav16 = tmp.appendingPathComponent("s.wav")
         _ = sh("/usr/bin/say", ["-o", aiff.path, "Sorry, I didn't mean to wake you up this late."], cwd: tmp)
-        _ = sh(root.appendingPathComponent("result/bin/ffmpeg").path,
+        _ = sh(BoothPaths.current.bin.appendingPathComponent("ffmpeg").path,
                ["-loglevel", "error", "-y", "-i", aiff.path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav16.path], cwd: tmp)
-        let ws = WhisperServer(root: root)
+        let ws = WhisperServer()
         var heard = ""
         var heardWords: [ASRWord] = []
         do {
@@ -361,7 +384,7 @@ enum SelfTest {
         func synth(_ text: String) -> [Int16] {
             let aiff = tmp.appendingPathComponent("e2e.aiff"), raw = tmp.appendingPathComponent("e2e.raw")
             sh("/usr/bin/say", ["-o", aiff.path, text], cwd: tmp)
-            sh(root.appendingPathComponent("result/bin/ffmpeg").path,
+            sh(BoothPaths.current.bin.appendingPathComponent("ffmpeg").path,
                ["-loglevel", "error", "-y", "-i", aiff.path, "-ar", "16000", "-ac", "1", "-f", "s16le", raw.path], cwd: tmp)
             let data = (try? Data(contentsOf: raw)) ?? Data()
             return data.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
@@ -430,6 +453,9 @@ enum SelfTest {
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
         p.currentDirectoryURL = cwd
+        var env = ProcessInfo.processInfo.environment
+        for (k, v) in BoothPaths.current.env { env[k] = v }
+        p.environment = env
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice

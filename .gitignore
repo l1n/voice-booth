@@ -8,3 +8,4 @@ Booth.app/
 profiles/
 macos/.icon-cache/
 sfxroles.local.json
+dist/

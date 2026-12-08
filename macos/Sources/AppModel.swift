@@ -70,7 +70,7 @@ final class AppModel: ObservableObject {
     private var player: AVAudioPlayer?
     private var playTimer: Timer?
     private let recorder = Recorder()
-    private lazy var whisper = WhisperServer(root: root)
+    private lazy var whisper = WhisperServer()
     private var sessionDir: URL?
     private var roomToneEnd: Double = 0
     private var ticker: Timer?
@@ -79,7 +79,7 @@ final class AppModel: ObservableObject {
     let editor: EditorModel
 
     init() {
-        root = AppModel.findRoot()
+        root = BoothPaths.current.data
         editor = EditorModel(root: root)
         refreshProjects()
         project = projects.first
@@ -131,7 +131,7 @@ final class AppModel: ObservableObject {
     }
 
     private func register(_ p: String) {
-        guard p.hasPrefix("/") else { return }
+        guard p.hasPrefix("/"), !BoothPaths.sandboxed else { return }
         var ext = UserDefaults.standard.stringArray(forKey: "externalProjects") ?? []
         if !ext.contains(p) { ext.append(p); UserDefaults.standard.set(ext, forKey: "externalProjects") }
     }
@@ -165,7 +165,39 @@ final class AppModel: ObservableObject {
             alert = "That folder isn't a Booth project (it has no script.md). To start one, use File ▸ New Project from Script…"
             return
         }
+        let lib = BoothPaths.current.projects.standardizedFileURL.path
+        if BoothPaths.sandboxed && url.deletingLastPathComponent().standardizedFileURL.path != lib {
+            // the sandboxed app's tools only reach its library, so bring the project in
+            let dest = freeName(in: BoothPaths.current.projects, url.lastPathComponent)
+            copyProject(url, to: dest, title: "Copying into your library") { [self] in
+                open(id(for: dest))
+                showFlash("Copied \(url.lastPathComponent) into your Booth library — the original is unchanged")
+            }
+            return
+        }
         open(id(for: url))
+    }
+
+    /// `name`, or `name 2`, `name 3`... — the first that's free in `dir`.
+    func freeName(in dir: URL, _ name: String) -> URL {
+        var n = 1, u = dir.appendingPathComponent(name)
+        while FileManager.default.fileExists(atPath: u.path) { n += 1; u = dir.appendingPathComponent("\(name) \(n)") }
+        return u
+    }
+
+    /// Copy a project folder (cloned on APFS, so usually instant) with progress, then `done`.
+    func copyProject(_ src: URL, to dest: URL, title: String, done: @escaping () -> Void) {
+        phase = .processing
+        job = JobProgress(title: title)
+        Task {
+            let err: String? = await Task.detached {
+                do { try FileManager.default.copyItem(at: src, to: dest); return nil } catch { return error.localizedDescription }
+            }.value
+            job = nil
+            phase = .idle
+            if let err { alert = "Couldn't copy the project: \(err)"; return }
+            done()
+        }
     }
 
     func open(_ p: String) {
@@ -210,24 +242,67 @@ final class AppModel: ObservableObject {
             alert = "\(dest.lastPathComponent) already exists there. Pick another name — Booth won't overwrite a folder."
             return
         }
-        phase = .processing
-        job = JobProgress(title: backup ? "Backing up" : "Saving a copy")
-        Task {
-            let err: String? = await Task.detached {
-                do { try FileManager.default.copyItem(at: src, to: dest); return nil } catch { return error.localizedDescription }
-            }.value
-            job = nil
-            phase = .idle
-            if let err { alert = "Couldn't save the copy: \(err)"; return }
+        let outside = BoothPaths.sandboxed
+            && dest.deletingLastPathComponent().standardizedFileURL.path != BoothPaths.current.projects.standardizedFileURL.path
+        copyProject(src, to: dest, title: backup ? "Backing up" : "Saving a copy") { [self] in
             let newID = id(for: dest)
             register(newID)
             refreshProjects()
             if backup {
                 showFlash("Backed up to \(dest.path)")
+            } else if outside {
+                // the sandboxed app can only work on projects in its library
+                showFlash("Saved a copy to \(dest.path). Booth works on projects in its library, so you're still in \(displayName(cur)).")
             } else {
                 project = newID
                 showFlash("Saved as \(displayName(newID)) — you're now working in the copy (\(displayName(cur)) is unchanged)")
             }
+        }
+    }
+
+    /// Download the whisper models if any are missing (the standalone app's first launch, or a
+    /// fresh checkout). Progress shows like a build.
+    func ensureModels(userAsked: Bool = false) {
+        let missing = BoothPaths.current.missingModels
+        if missing.isEmpty {
+            if userAsked { showFlash("The speech models are already downloaded") }
+            return
+        }
+        guard phase == .idle else { return }
+        phase = .processing
+        job = JobProgress(title: "Downloading speech models")
+        Task {
+            let (code, _, err) = await runBooth(["models"], capture: false)
+            job = nil
+            phase = .idle
+            if code == 0 {
+                showFlash("Speech models ready")
+            } else {
+                alert = "Couldn't download the speech models. Check your connection, then use File ▸ Download Speech Models… to try again.\n\(err.suffix(300))"
+            }
+        }
+    }
+
+    /// The Freesound API key (for sound effects), kept in the data folder, readable only by you.
+    func setFreesoundKey() {
+        let a = NSAlert()
+        a.messageText = "Freesound API key"
+        a.informativeText = "Booth finds sound effects for your scripts on Freesound. Get a free key at freesound.org/apiv2/apply and paste it here. It's stored only on this Mac."
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        a.accessoryView = field
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = field
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let key = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        let url = root.appendingPathComponent(".freesound_key")
+        do {
+            try key.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            showFlash("Freesound key saved")
+        } catch {
+            alert = "Couldn't save the key: \(error.localizedDescription)"
         }
     }
 
@@ -242,7 +317,15 @@ final class AppModel: ObservableObject {
         phase = .processing
         job = JobProgress(title: "Importing audio")
         Task {
-            let (code, out, err) = await runBooth(["import-audio", name, url.path], capture: true)
+            // the app may read what you picked; its tools only reach the library, so stage a copy
+            let staged = BoothPaths.current.staging("inbox").appendingPathComponent(url.lastPathComponent)
+            try? FileManager.default.removeItem(at: staged)
+            let copied: String? = await Task.detached {
+                do { try FileManager.default.copyItem(at: url, to: staged); return nil } catch { return error.localizedDescription }
+            }.value
+            if let copied { job = nil; phase = .idle; alert = "Couldn't read \(url.lastPathComponent): \(copied)"; return }
+            let (code, out, err) = await runBooth(["import-audio", name, staged.path], capture: true)
+            try? FileManager.default.removeItem(at: staged)
             job = nil
             phase = .idle
             if code == 0 {
@@ -366,10 +449,23 @@ final class AppModel: ObservableObject {
             phase = .processing
             job = JobProgress(title: "Exporting")
             appendLog("\n$ booth export \(name) --to \(url.path)\n")
-            var args = ["export", name, "--to", url.path, "--format", ext]
+            // exported inside the library (all the sandboxed tools can reach), then moved to `url`
+            let staged = BoothPaths.current.staging("outbox").appendingPathComponent(url.lastPathComponent)
+            try? FileManager.default.removeItem(at: staged)
+            var args = ["export", name, "--to", staged.path, "--format", ext]
             if !who.isEmpty { args += ["--artist", who] }
             if let range { args += ["--start", String(format: "%.3f", range.0), "--end", String(format: "%.3f", range.1)] }
-            let (code, _, err) = await runBooth(args, capture: false)
+            var (code, _, err) = await runBooth(args, capture: false)
+            if code == 0 {
+                do {
+                    if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+                    try FileManager.default.moveItem(at: staged, to: url)
+                } catch {
+                    code = 1
+                    err = "Couldn't save it to \(url.path): \(error.localizedDescription)"
+                    try? FileManager.default.removeItem(at: staged)
+                }
+            }
             job = nil
             phase = .idle
             if code == 0 {
@@ -654,14 +750,16 @@ final class AppModel: ObservableObject {
     /// Run the `booth` launcher. capture=true returns stdout; otherwise streams into the log.
     func runBooth(_ args: [String], capture: Bool) async -> (Int32, String, String) {
         let p = Process()
-        p.executableURL = root.appendingPathComponent("booth")
+        p.executableURL = BoothPaths.current.launcher
         p.arguments = args
         p.currentDirectoryURL = root
         var env = ProcessInfo.processInfo.environment
         let user = NSUserName()
-        env["PATH"] = "/etc/profiles/per-user/\(user)/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = BoothPaths.current.bundled ? "/usr/bin:/bin:/usr/sbin:/sbin"
+            : "/etc/profiles/per-user/\(user)/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PYTHONUNBUFFERED"] = "1"
         env["BOOTH_PROGRESS"] = "1"
+        for (k, v) in BoothPaths.current.env { env[k] = v }
         p.environment = env
         let outPipe = Pipe(), errPipe = Pipe()
         p.standardOutput = outPipe

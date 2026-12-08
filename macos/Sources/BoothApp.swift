@@ -9,7 +9,7 @@ struct BoothApp: App {
             ContentView()
                 .environmentObject(model)
                 .frame(minWidth: 960, minHeight: 620)
-                .onAppear { delegate.model = model }
+                .onAppear { delegate.model = model; model.ensureModels() }
                 .alert("Booth", isPresented: Binding(get: { model.alert != nil },
                                                      set: { if !$0 { model.alert = nil } })) {
                     Button("OK") {}
@@ -24,6 +24,9 @@ struct BoothApp: App {
 struct FileCommands: Commands {
     @ObservedObject var model: AppModel
     var body: some Commands {
+        CommandGroup(after: .appSettings) {
+            Button("Freesound API Key…") { model.setFreesoundKey() }
+        }
         CommandGroup(replacing: .newItem) {
             Button("New Project from Script…") { model.showImport = true }
                 .keyboardShortcut("n").disabled(model.isBusy)
@@ -63,6 +66,7 @@ struct FileCommands: Commands {
             }
             .disabled(model.isBusy)
             Divider()
+            Button("Download Speech Models…") { model.ensureModels(userAsked: true) }.disabled(model.isBusy)
             Button("Show Project in Finder") { model.revealProject() }
                 .keyboardShortcut("r", modifiers: [.command, .shift]).disabled(model.project == nil)
         }

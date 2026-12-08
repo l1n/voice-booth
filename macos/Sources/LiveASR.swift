@@ -4,31 +4,33 @@ import Darwin
 /// Local whisper-server (whisper.cpp, from the Nix runtime) kept warm for live follow.
 /// Audio never leaves the machine.
 final class WhisperServer {
-    let root: URL
+    let paths: BoothPaths
     let model: String
     private(set) var port: Int = 0
     private var proc: Process?
 
-    init(root: URL, model: String = "base.en") { self.root = root; self.model = model }
+    init(model: String = "base.en", paths: BoothPaths = .current) { self.paths = paths; self.model = model }
 
     var isRunning: Bool { proc?.isRunning ?? false }
 
     func start() throws {
         if isRunning { return }
-        let modelFile = root.appendingPathComponent("models/ggml-\(model).bin")
+        let modelFile = paths.model(model)
         guard FileManager.default.fileExists(atPath: modelFile.path) else {
             throw NSError(domain: "Booth", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                "The whisper model isn't downloaded yet. Run `./booth models` in the voice-booth folder (once, about 640 MB)."])
+                "The speech model isn't downloaded yet (File ▸ Download Speech Models…, about 640 MB, once)."])
         }
         port = WhisperServer.freePort()
         let p = Process()
-        p.executableURL = root.appendingPathComponent("result/bin/whisper-server")
-        p.arguments = ["-m", root.appendingPathComponent("models/ggml-\(model).bin").path,
+        p.executableURL = paths.bin.appendingPathComponent("whisper-server")
+        p.arguments = ["-m", modelFile.path,
                        "--port", "\(port)", "--host", "127.0.0.1", "-t", "4", "-sns",
                        // DTW word timing (needs flash attention off): far steadier than token timestamps
                        "--dtw", model, "-nfa"]
+            + (ProcessInfo.processInfo.environment["BOOTH_NO_GPU"] == "1" ? ["-ng"] : [])   // CI: CPU only
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
+        p.environment = ProcessInfo.processInfo.environment.merging(paths.env) { $1 }
         try p.run()
         proc = p
     }

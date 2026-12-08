@@ -1,8 +1,7 @@
 """voice-booth command line. See `booth help`."""
 import argparse, json, os, subprocess, sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PROJECTS = os.path.join(ROOT, "projects")
+from .paths import ROOT, PROJECTS
 
 
 def proj_dir(name):
@@ -223,9 +222,16 @@ def cmd_export(a):
 
 def cmd_models(a):
     """Download the whisper models Booth uses (about 640 MB, once)."""
-    from . import asr
-    for name in asr.ALL_MODELS:
-        print("ok  ", asr.model_path(name))
+    from . import asr, progress
+    progress.plan(["Downloading models"])
+    progress.stage("Downloading models", "speech recognition, about 640 MB (first time only)")
+    names = list(asr.ALL_MODELS)
+    for k, name in enumerate(names):
+        def hook(done, total, k=k, name=name):
+            if total > 0:
+                progress.report((k + done / total) / len(names), f"{name}: {done / 1e6:.0f} of {total / 1e6:.0f} MB")
+        print("ok  ", asr.model_path(name, on_progress=hook))
+    progress.report(1.0, "done")
 
 
 def cmd_import_audio(a):
@@ -340,7 +346,69 @@ def main(argv=None):
     s.add_argument("--no-preview", action="store_true")
     s.set_defaults(fn=cmd_all)
     a = ap.parse_args(argv)
+    _confine(a)
     a.fn(a)
+
+
+def _is_url(s):
+    return "://" in (s or "")
+
+
+def _confine(a):
+    """Lock this run down to what its command needs before doing anything (see sandbox.py)."""
+    from . import sandbox
+    from .paths import HOME, MODELS
+    # paths on the command line, made absolute first (the working folder may be off limits after)
+    for k in ("source", "file", "to"):
+        v = getattr(a, k, None)
+        if v and not _is_url(v):
+            setattr(a, k, os.path.abspath(os.path.expanduser(v)))
+    if a.cmd == "fx-preview":
+        a.out = os.path.abspath(a.out)
+    if getattr(a, "name", None) and (os.path.isabs(a.name) or os.path.sep in a.name):
+        a.name = os.path.abspath(a.name)
+    if a.cmd == "profile":
+        if a.action == "make" and len(a.args) > 1 and not _is_url(a.args[1]):
+            a.args[1] = os.path.abspath(os.path.expanduser(a.args[1]))
+        if a.action == "use" and a.args and os.path.sep in a.args[0]:
+            a.args[0] = os.path.abspath(a.args[0])
+
+    for d in (HOME, MODELS, os.path.join(HOME, "profiles")):
+        os.makedirs(d, exist_ok=True)
+    pol = sandbox.Policy(rw=[HOME, MODELS])
+    projects = [a.name] if getattr(a, "name", None) else []
+    if a.cmd == "profile" and a.action == "use" and a.args:
+        projects.append(a.args[0])
+    for n in projects:
+        p = proj_dir(n)
+        pol.rw.append(p if os.path.exists(p) else os.path.dirname(p))
+    for k in ("source", "file"):
+        v = getattr(a, k, None)
+        if v and not _is_url(v):
+            pol.ro.append(v)
+    if a.cmd == "profile" and a.action == "make" and len(a.args) > 1 and not _is_url(a.args[1]):
+        pol.ro.append(a.args[1])
+    for out in (getattr(a, "to", None), a.out if a.cmd == "fx-preview" else None):
+        if out:
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            pol.rw.append(os.path.dirname(out))
+
+    # the web: only for commands that download something
+    from .asr_models import ALL_MODELS
+    models_missing = any(not os.path.exists(os.path.join(MODELS, f"ggml-{m}.bin")) for m in ALL_MODELS)
+    pol.web = (a.cmd in ("models", "sfx")
+               or (a.cmd == "new" and _is_url(a.source))
+               or (a.cmd == "profile" and a.action == "make" and len(a.args) > 1 and _is_url(a.args[1]))
+               or (a.cmd == "all" and not a.no_sfx)
+               or (a.cmd in ("build", "rec", "all") and models_missing))
+    if a.cmd == "rec" and not a.no_live:
+        from .asr_models import LIVE_PORT
+        pol.local_ports.append(LIVE_PORT)
+    sandbox.confine(pol)
+    try:
+        os.chdir(HOME)
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":
