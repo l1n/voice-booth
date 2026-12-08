@@ -1,0 +1,158 @@
+"""Parse a scriptbin-style script.md into a structured shot list (JSON).
+
+Block conventions (from the script's own legend):
+  [...]  = listener line (a silent gap where the listener would respond)
+  [...]  = SFX, non-verbal vocals, or scene description
+  (...)  = tone indicator (attached to the line it modifies)
+
+Output: a list of items, each one of:
+  {kind: "say",    id, idx, text, tones:[...], raw}      # performer speaks `text`
+  {kind: "gap",    id, idx, raw}                          # listener gap
+  {kind: "sfx",    id, idx, cues:[...], nonverbals:[...], scene, raw}
+  {kind: "scene",  id, idx, text, raw}                    # scene-only description
+Items keep source order so the booth can walk the script top to bottom.
+"""
+import sys, json, re
+
+ELLIPSIS = "…"
+
+def norm(s):
+    return s.replace(ELLIPSIS, "...").replace("’", "'").replace("“", '"').replace("”", '"')
+
+def is_gap(inner):
+    # only dots / whitespace between the brackets
+    return re.fullmatch(r"[.\s]*", inner.replace(ELLIPSIS, "...")) is not None
+
+# vocab that marks a bracket chunk as a performed non-verbal vocalisation
+# rather than an external sound effect or a pure scene note.
+NONVERBAL = re.compile(r"\b(chuckles?|giggles?|laughs?|moans?|moaning|groans?|grunts?|grunting|"
+                       r"sighs?|sighing|gasps?|gasping|pants?|panting|breathing|breath|smooch(es)?|"
+                       r"snickers?|squeals?|whimpers?|whines?|kiss(es|ing)?)\b", re.I)
+
+def split_bracket(inner):
+    """A bracket block can bundle several things, e.g.
+       'chuckles, SFX: door opens' or 'sighs, SFX: rain on the window, wind picks up'.
+       Return (sfx_cues, nonverbals, scene_text)."""
+    sfx, nonverbals, scene = [], [], []
+    # segments split on ; and , but keep 'SFX:' spans together as one cue each
+    # strategy: find 'SFX:' markers; text after a marker (until next SFX: or ;) is an sfx cue.
+    parts = re.split(r"\bSFX\s*:", inner)
+    head = parts[0]
+    for seg in re.split(r"[;,]", head):
+        seg = seg.strip(" .")
+        if not seg:
+            continue
+        (nonverbals if NONVERBAL.search(seg) else scene).append(seg)
+    for tail in parts[1:]:
+        # the sfx cue is everything up to the next ';' ... but a following ',' often
+        # continues the same sfx description, so split only on ';'
+        chunks = re.split(r";|\.\s+(?=[A-Z])", tail)
+        cue = chunks[0].strip(" .")
+        if cue:
+            sfx.append(cue)
+        for extra in chunks[1:]:
+            extra = extra.strip(" .")
+            if not extra:
+                continue
+            (nonverbals if NONVERBAL.search(extra) else scene).append(extra)
+    return sfx, nonverbals, scene
+
+def parse(text):
+    text = norm(text)
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
+    items = []
+    # skip the front-matter (everything up to and including the legend line)
+    start = 0
+    for i, b in enumerate(blocks):
+        if "listener lines" in b and "SFX" in b:
+            start = i + 1
+            break
+    body = blocks[start:]
+    # also drop the LS:/BS: glossary lines and a leading sample-quote block if present
+    body = [b for b in body if not re.match(r"^(LS|BS)\s*:", b)]
+
+    idx = 0
+    for b in body:
+        m = re.fullmatch(r"\[(.*)\]", b, re.S)
+        if m:
+            inner = m.group(1).strip()
+            if is_gap(inner):
+                items.append({"kind": "gap", "idx": idx, "raw": b})
+            else:
+                sfx, nonverbals, scene = split_bracket(inner)
+                items.append({"kind": "sfx", "idx": idx, "cues": sfx,
+                              "nonverbals": nonverbals, "scene": "; ".join(scene),
+                              "raw": b})
+            idx += 1
+            continue
+        # a spoken line. It may carry inline [..] cues (nonverbal / mid-line SFX /
+        # pauses) and (..) tone indicators. Pull both out; keep the word position of
+        # each inline cue so SFX can be placed at the right moment in the line.
+        tones = [t.strip() for t in re.findall(r"\(([^)]*)\)", b)]
+        no_tone = re.sub(r"\([^)]*\)", " ", b)
+        inline, spoken_words = [], []
+        for tok in re.split(r"(\[[^\]]*\])", no_tone):
+            if tok.startswith("[") and tok.endswith("]"):
+                inner = tok[1:-1].strip()
+                if is_gap(inner):
+                    inline.append({"at_word": len(spoken_words), "gap": True})
+                    continue
+                sfx, nonverbals, scene = split_bracket(inner)
+                inline.append({"at_word": len(spoken_words), "cues": sfx,
+                               "nonverbals": nonverbals, "scene": "; ".join(scene)})
+            else:
+                spoken_words += tok.replace("*", "").split()
+        spoken_plain = " ".join(spoken_words)
+        if spoken_plain:
+            items.append({"kind": "say", "idx": idx, "text": spoken_plain,
+                          "tones": tones, "inline": inline, "raw": b})
+            idx += 1
+    for n, it in enumerate(items):
+        it["id"] = n
+    return items
+
+def _main():
+    items = parse(open(sys.argv[1], encoding="utf-8").read())
+    out = sys.argv[2] if len(sys.argv) > 2 else None
+    if out:
+        json.dump(items, open(out, "w"), indent=2, ensure_ascii=False)
+    from collections import Counter
+    c = Counter(it["kind"] for it in items)
+    print("items:", len(items), dict(c))
+    print("sfx cues:", sum(len(it["cues"]) for it in items if it["kind"] == "sfx"))
+
+
+# ---------------------------------------------------------------------------
+# Word-level view used by the aligner.
+
+_PUNCT = re.compile(r"[^\w']+")
+
+def norm_word(w):
+    w = norm(w).lower().replace("*", "")
+    w = _PUNCT.sub("", w).strip("'")
+    return w
+
+def script_words(items):
+    """Flatten spoken lines into [{w, raw, item, i}] and set item['w0'], item['w1']
+    (global index range of the item's words, w1 exclusive)."""
+    words = []
+    for it in items:
+        if it["kind"] != "say":
+            continue
+        it["w0"] = len(words)
+        for i, raw in enumerate(it["text"].split()):
+            nw = norm_word(raw)
+            if not nw:          # pure punctuation like "..." -> not a spoken word
+                continue
+            words.append({"w": nw, "raw": raw, "item": it["id"], "i": i})
+        it["w1"] = len(words)
+    return words
+
+def load(path):
+    text = open(path, encoding="utf-8").read()
+    items = parse(text)
+    words = script_words(items)
+    return items, words
+
+if __name__ == "__main__":
+    _main()

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# voice-booth launcher: runs the CLI against the pinned Nix runtime (no venv, no global installs).
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -x "$HERE/result/bin/python3" ]; then
+  echo "building runtime (first run only)…" >&2
+  nix build "$HERE#runtime" -o "$HERE/result"
+fi
+export PYTHONPATH="$HERE/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$HERE/result/bin/python3" -m booth.cli "$@"

@@ -1,0 +1,338 @@
+"""voice-booth command line. See `booth help`."""
+import argparse, json, os, subprocess, sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROJECTS = os.path.join(ROOT, "projects")
+
+
+def proj_dir(name):
+    if os.path.isabs(name) or os.path.sep in name:
+        return os.path.abspath(name)
+    return os.path.join(PROJECTS, name)
+
+
+def _load_analysis(p):
+    ap = os.path.join(p, "build", "analysis.json")
+    if not os.path.exists(ap):
+        raise SystemExit("no build yet — run: booth build " + os.path.basename(p))
+    return json.load(open(ap))
+
+
+def cmd_new(a):
+    from .fetch import import_script
+    p = proj_dir(a.name)
+    import_script(a.source, p)
+    from . import script
+    items, words = script.load(os.path.join(p, "script.md"))
+    print(f"imported -> {p}")
+    print(f"  {len(words)} spoken words, {sum(k['kind']=='say' for k in items)} lines, "
+          f"{sum(k['kind']=='sfx' for k in items)} sfx/vocal cues")
+    print(f"next: booth rec {a.name}")
+
+
+def cmd_export_script(a):
+    """Parsed script as JSON on stdout (consumed by Booth.app)."""
+    from . import script
+    items, words = script.load(os.path.join(proj_dir(a.name), "script.md"))
+    json.dump({"items": items, "words": [w["w"] for w in words]}, sys.stdout, ensure_ascii=False)
+
+
+def cmd_list(a):
+    os.makedirs(PROJECTS, exist_ok=True)
+    names = sorted(d for d in os.listdir(PROJECTS)
+                   if not d.startswith("_") and os.path.exists(os.path.join(PROJECTS, d, "script.md")))
+    print("\n".join(names))
+
+
+def cmd_rec(a):
+    from .record import run_booth
+    run_booth(proj_dir(a.name), device=a.device, live_model=a.model,
+              roomtone=a.roomtone, no_live=a.no_live)
+
+
+def cmd_build(a):
+    from . import process, progress
+    progress.plan(["Transcribing", "Aligning takes", "Review page"])
+    p = proj_dir(a.name)
+    res = process.analyze(p, model=a.model, silence_cap=a.silence)
+    final = not progress.planned("Mixing & mastering")     # `all` writes it once, at the end
+    if final:
+        progress.stage("Review page")
+    _write_review(p, res)
+    if final:
+        progress.report(1.0)
+    print("review -> " + os.path.join(p, "build", "review.html"))
+
+
+def cmd_sfx(a):
+    from . import process, sfx_freesound
+    p = proj_dir(a.name)
+    ap = os.path.join(p, "build", "analysis.json")
+    plan = json.load(open(ap))["sfx_plan"] if os.path.exists(ap) else process.nominal_plan(p)
+    token = sfx_freesound.find_token(p, a.token)
+    if not token:
+        raise SystemExit(
+            "No Freesound API token. Get one at https://freesound.org/apiv2/apply/ and either:\n"
+            f"  echo YOUR_TOKEN > {os.path.join(p, '.freesound_key')}\n"
+            "  or: export FREESOUND_TOKEN=YOUR_TOKEN\n"
+            "  or: booth sfx <name> --token YOUR_TOKEN")
+    from . import progress
+    progress.stage("Sound effects", "searching Freesound")
+    srcs = sfx_freesound.resolve_roles(p, plan, token, log=print, allow_nc=a.allow_nc)
+    progress.report(0.8)
+    got = sum(1 for v in srcs.values() if v)
+    print(f"sourced {got}/{len(srcs)} sound roles for {len(plan)} placements "
+          f"-> {os.path.join(p, 'build', 'sfx.json')}")
+    print("credits  -> " + os.path.join(p, "build", "credits.txt"))
+    if not a.no_preview:
+        from . import render
+        from .process import attach_sources
+        prev_plan = plan if os.path.exists(ap) else process.nominal_plan(p)
+        out = render.sfx_preview(p, attach_sources(prev_plan, srcs), log=print)
+        print("preview  -> " + out + ("" if os.path.exists(ap) else "   (estimated timing; re-run after recording)"))
+    if os.path.exists(ap):
+        _write_review(p, json.load(open(ap)))
+
+
+def cmd_render(a):
+    from . import progress, render
+    progress.plan(["Mixing & mastering", "Review page"])
+    p = proj_dir(a.name)
+    res = _load_analysis(p)
+    sfx = None if a.no_sfx else _current_sfx(p, res)
+    out = render.build_final(p, res, sfx_manifest=sfx, out_name=a.out, fmt=a.format,
+                             target_I=a.lufs, target_TP=a.tp, duck=not a.no_duck, log=print)
+    m = render.measure(out)
+    print(f"master: {out}\n  {m['I']} LUFS, true peak {m['TP']} dBTP, LRA {m['LRA']}")
+    progress.stage("Review page")
+    _write_review(p, res, sfx=sfx, audio_rel=os.path.basename(out))
+    progress.report(1.0)
+
+
+def cmd_review(a):
+    p = proj_dir(a.name)
+    res = _load_analysis(p)
+    sfx = _current_sfx(p, res)
+    audio = None
+    for f in ("master.mp3", "master.wav", "master.opus"):
+        if os.path.exists(os.path.join(p, "build", f)):
+            audio = f; break
+    out = _write_review(p, res, sfx=sfx, audio_rel=audio)
+    if a.open:
+        subprocess.run(["open", out])
+    print(out)
+
+
+def _current_sfx(p, res):
+    """Sourced clips (cue -> file) attached to the latest build's real SFX timings."""
+    from .process import attach_sources
+    sp = os.path.join(p, "build", "sfx.json")
+    if not os.path.exists(sp):
+        return None
+    d = json.load(open(sp))
+    src = d.get("sources") or {}
+    return attach_sources(res.get("sfx_plan", []), src)
+
+
+def _write_review(p, res, sfx=None, audio_rel=None):
+    from . import review
+    if audio_rel is None:
+        for f in ("master.mp3", "master.wav", "master.opus"):
+            if os.path.exists(os.path.join(p, "build", f)):
+                audio_rel = f; break
+    if sfx is None:
+        sfx = _current_sfx(p, res)
+    return review.write(p, res, sfx=sfx, audio_rel=audio_rel)
+
+
+def cmd_all(a):
+    from . import progress, sfx_freesound
+    progress.plan(["Transcribing", "Aligning takes", "Sound effects", "Mixing & mastering", "Review page"])
+    cmd_build(a)
+    progress.stage("Sound effects")
+    p = proj_dir(a.name)
+    sp = os.path.join(p, "build", "sfx.json")
+    if os.path.exists(sp):
+        have = {k for k, v in (json.load(open(sp)).get("sources") or {}).items() if v}
+        need = {pl["role"] for pl in _load_analysis(p)["sfx_plan"]}
+        if need <= have:
+            progress.report(1.0, "reusing the clips already sourced")
+            print("sfx: reusing sourced clips (run `booth sfx` to re-source)")
+            cmd_render(a)
+            return
+    if sfx_freesound.find_token(p, a.token):
+        try:
+            cmd_sfx(a)
+        except SystemExit as e:
+            print("sfx:", e)
+    else:
+        print("sfx: (skipped — no Freesound token)")
+    cmd_render(a)
+
+
+def cmd_profile(a):
+    from . import profile
+    if a.action == "list":
+        for n in profile.list_profiles():
+            pr = profile.load(n)
+            o = pr.get("outro")
+            print(f"{n:16s} {pr['loudness']['I']} LUFS  outro: {str(o['seconds']) + ' s' if o else '-'}  ({pr.get('title') or pr['source']})")
+        return
+    if a.action == "make":
+        if len(a.args) < 2:
+            raise SystemExit("usage: booth profile make NAME SOURCE [--outro auto|START-END]")
+        profile.make(a.args[0], a.args[1], outro=a.outro)
+        return
+    if a.action == "use":
+        if len(a.args) < 2:
+            raise SystemExit("usage: booth profile use PROJECT NAME|none")
+        p = proj_dir(a.args[0])
+        meta_p = os.path.join(p, "project.json")
+        meta = json.load(open(meta_p)) if os.path.exists(meta_p) else {}
+        name = None if a.args[1] == "none" else a.args[1]
+        if name and not profile.load(name):
+            raise SystemExit(f"no profile '{name}' (have: {', '.join(profile.list_profiles()) or 'none'})")
+        meta["profile"] = name
+        if a.amount is not None:
+            meta["profile_amount"] = max(0.0, min(1.0, a.amount))
+        json.dump(meta, open(meta_p, "w"), indent=1)
+        print(f"{a.args[0]}: mic profile -> {name or 'none'}"
+              + (f" at {meta.get('profile_amount', 1.0):.0%}" if name else ""))
+
+
+def cmd_export(a):
+    from . import progress, render
+    p = proj_dir(a.name)
+    if a.name_only:
+        print(render.export_title(p))
+        return
+    fmt = a.format or (os.path.splitext(a.to)[1].lstrip(".").lower() if a.to else "mp3")
+    if fmt not in ("mp3", "m4a", "wav", "flac"):
+        raise SystemExit(f"unknown format {fmt} (mp3, m4a, wav, flac)")
+    dest = a.to or os.path.join(p, "build", "export", f"{render.export_title(p)}.{fmt}")
+    if os.path.splitext(dest)[1].lower() != "." + fmt:
+        dest += "." + fmt
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    progress.plan(["Exporting"])
+    if a.start is not None and a.end is not None:
+        render.export_range(p, dest, a.start, a.end, artist=a.artist, genre=a.genre, log=print)
+    else:
+        render.export_master(p, dest, target_I=a.lufs, target_TP=a.tp, artist=a.artist, genre=a.genre, log=print)
+    progress.report(1.0)
+
+
+def cmd_import_audio(a):
+    """Add an audio file recorded elsewhere as a new session of a project."""
+    import subprocess, time as _t
+    from .asr import BIN
+    p = proj_dir(a.name)
+    if not os.path.exists(os.path.join(p, "script.md")):
+        raise SystemExit(f"no project at {p}")
+    if not os.path.exists(a.file):
+        raise SystemExit(f"no such file: {a.file}")
+    sid = _t.strftime("%Y%m%d-%H%M%S")
+    d = os.path.join(p, "sessions", sid)
+    os.makedirs(d, exist_ok=False)
+    out = os.path.join(d, "audio.flac")
+    r = subprocess.run([os.path.join(BIN, "ffmpeg"), "-hide_banner", "-loglevel", "error", "-i", a.file,
+                        "-vn", "-ac", "1", "-ar", "48000", "-c:a", "flac", "-sample_fmt", "s32", out])
+    if r.returncode != 0:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+        raise SystemExit("couldn't read that audio file")
+    import soundfile as sf
+    dur = sf.info(out).duration
+    json.dump({"sr": 48000, "roomtone": None, "markers": [], "recorded": _t.strftime("%Y-%m-%d %H:%M:%S"),
+               "duration": round(dur, 2), "source": "import", "file": os.path.basename(a.file)},
+              open(os.path.join(d, "session.json"), "w"), indent=1)
+    print(f"imported {os.path.basename(a.file)} ({dur / 60:.1f} min) as session {sid}")
+
+
+def cmd_fx_preview(a):
+    """Render a stretch of a session with an effect (plus a little context) to a wav, for auditioning."""
+    import numpy as np, soundfile as sf
+    from . import fx
+    from .process import list_sessions, load_audio
+    p = proj_dir(a.name)
+    sess = next((s for s in list_sessions(p) if s["sid"] == a.sid), None)
+    if sess is None:
+        raise SystemExit(f"no session {a.sid}")
+    x, sr = load_audio(sess["audio"])
+    if sr != fx.SR:
+        from scipy.signal import resample_poly
+        x = resample_poly(x, fx.SR, sr).astype(np.float32)
+    ctx = 0.5
+    a0, b1 = max(0.0, a.t0 - ctx), min(len(x) / fx.SR, a.t1 + ctx)
+    seg = x[int(a0 * fx.SR): int(b1 * fx.SR)]
+    y = fx.apply(seg, [(a.t0 - a0, a.t1 - a0, a.fx)]) if a.fx != "none" else seg
+    pk = float(np.abs(y).max()) or 1.0
+    y = y * min(10 ** (-1 / 20) / pk, 10 ** (-20 / 20) / max(1e-6, float(np.sqrt((seg ** 2).mean()))))
+    sf.write(a.out, y.astype(np.float32), fx.SR, subtype="PCM_16")
+    print(a.out)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="booth", description="script-aware recording booth")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("new", help="import a script (scriptbin URL or local file)")
+    s.add_argument("source"); s.add_argument("name"); s.set_defaults(fn=cmd_new)
+    s = sub.add_parser("export-script", help="parsed script as JSON (for Booth.app)")
+    s.add_argument("name"); s.set_defaults(fn=cmd_export_script)
+    s = sub.add_parser("list", help="list projects"); s.set_defaults(fn=cmd_list)
+    s = sub.add_parser("rec", help="record a take, following the script live")
+    s.add_argument("name"); s.add_argument("--device"); s.add_argument("--model", default="base.en")
+    s.add_argument("--roomtone", type=float, default=3.0); s.add_argument("--no-live", action="store_true")
+    s.set_defaults(fn=cmd_rec)
+    s = sub.add_parser("build", help="transcribe, resolve takes, write review")
+    s.add_argument("name"); s.add_argument("--model", default="small.en")
+    s.add_argument("--silence", type=float, default=3.0); s.set_defaults(fn=cmd_build)
+    s = sub.add_parser("sfx", help="source SFX from Freesound (works before recording)")
+    s.add_argument("name"); s.add_argument("--token")
+    s.add_argument("--allow-nc", action="store_true", help="also allow CC BY-NC clips")
+    s.add_argument("--no-preview", action="store_true", help="skip the SFX-only preview render")
+    s.set_defaults(fn=cmd_sfx)
+    s = sub.add_parser("render", help="mix + master to a target loudness")
+    s.add_argument("name"); s.add_argument("--out", default="master")
+    s.add_argument("--format", default="mp3", choices=["mp3", "wav", "opus"])
+    s.add_argument("--lufs", type=float, default=-16.0); s.add_argument("--tp", type=float, default=-1.5)
+    s.add_argument("--no-sfx", action="store_true"); s.add_argument("--no-duck", action="store_true")
+    s.set_defaults(fn=cmd_render)
+    s = sub.add_parser("review", help="(re)write the HTML review page")
+    s.add_argument("name"); s.add_argument("--open", action="store_true"); s.set_defaults(fn=cmd_review)
+    s = sub.add_parser("profile", help="mic profiles: make NAME SOURCE | use PROJECT NAME | list")
+    s.add_argument("action", choices=["make", "use", "list"]); s.add_argument("args", nargs="*")
+    s.add_argument("--outro", help="lift the sign-off from the source: auto | START-END seconds")
+    s.add_argument("--amount", type=float, help="with use: how much of the EQ match to apply, 0..1")
+    s.set_defaults(fn=cmd_profile)
+    s = sub.add_parser("export", help="master the last mix into mp3 / m4a / wav / flac")
+    s.add_argument("name"); s.add_argument("--to", help="destination file (default build/export/<title>.<fmt>)")
+    s.add_argument("--format", choices=["mp3", "m4a", "wav", "flac"])
+    s.add_argument("--lufs", type=float, default=-16.0); s.add_argument("--tp", type=float, default=-1.5)
+    s.add_argument("--name-only", action="store_true", help="just print the suggested title")
+    s.add_argument("--artist", help="performer (artist tag)")
+    s.add_argument("--start", type=float, help="export only from here (master seconds) ...")
+    s.add_argument("--end", type=float, help="... to here")
+    s.add_argument("--genre", default="Audio Roleplay")
+    s.set_defaults(fn=cmd_export)
+    s = sub.add_parser("import-audio", help="add an audio file recorded elsewhere as a session")
+    s.add_argument("name"); s.add_argument("file"); s.set_defaults(fn=cmd_import_audio)
+    s = sub.add_parser("fx-preview", help="audition an effect on a stretch of a session")
+    s.add_argument("name"); s.add_argument("--sid", required=True)
+    s.add_argument("--t0", type=float, required=True); s.add_argument("--t1", type=float, required=True)
+    s.add_argument("--fx", required=True); s.add_argument("--out", required=True)
+    s.set_defaults(fn=cmd_fx_preview)
+    s = sub.add_parser("all", help="build + sfx + render + review")
+    s.add_argument("name"); s.add_argument("--model", default="small.en"); s.add_argument("--token")
+    s.add_argument("--allow-nc", action="store_true")
+    s.add_argument("--silence", type=float, default=3.0); s.add_argument("--out", default="master")
+    s.add_argument("--format", default="mp3", choices=["mp3", "wav", "opus"])
+    s.add_argument("--lufs", type=float, default=-16.0); s.add_argument("--tp", type=float, default=-1.5)
+    s.add_argument("--no-sfx", action="store_true"); s.add_argument("--no-duck", action="store_true")
+    s.add_argument("--no-preview", action="store_true")
+    s.set_defaults(fn=cmd_all)
+    a = ap.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+projects/
+models/
+.freesound_key
+__pycache__/
+result
+Booth.app/
+.DS_Store
+profiles/
+macos/.icon-cache/
+sfxroles.local.json
