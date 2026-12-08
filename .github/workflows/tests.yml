@@ -15,7 +15,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 120
     env:
-      BOOTH_NO_GPU: "1"            # whisper on the CPU: on the runners' virtual GPU, regression took 30 min
+      BOOTH_NO_GPU: "1"            # whisper on the CPU (the runners' GPU is a virtual one)
       BOOTH_REQUIRE_SANDBOX: "1"   # a run that can't sandbox itself fails instead of carrying on
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +45,8 @@ jobs:
         run: ./booth models
       - name: Unit tests
         run: result/bin/python3 -I tests/unit_test.py
+      - name: DSP against scipy
+        run: result/bin/python3 -I tests/dsp_test.py
       - name: Sandbox (Seatbelt)
         run: result/bin/python3 -I tests/sandbox_test.py
       - name: Synthetic project (macOS say)
@@ -94,6 +96,8 @@ jobs:
           gc-max-store-size: 1G      # keeps only what `result` needs (it's a GC root)
       - name: Unit tests
         run: result/bin/python3 -I tests/unit_test.py
+      - name: DSP against scipy
+        run: result/bin/python3 -I tests/dsp_test.py
       - name: Sandbox (Landlock)
         run: result/bin/python3 -I tests/sandbox_test.py
       - name: Parse a script (sandboxed CLI)

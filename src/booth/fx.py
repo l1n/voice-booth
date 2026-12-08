@@ -80,7 +80,7 @@ def process(seg, name):
         y = _ffmpeg_af(x, spec["af"])
         y = np.pad(y, (0, max(0, len(x) - len(y))))[: len(x)]
     if "ir" in spec:
-        from scipy.signal import oaconvolve
+        from .dsp import oaconvolve
         rt, wet = spec["ir"]
         y = y + wet * oaconvolve(y, _reverb_ir(rt))[: len(y)].astype(np.float32) * 3.0
     return y[: len(seg)].astype(np.float32), y[len(seg):].astype(np.float32)

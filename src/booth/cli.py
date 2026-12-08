@@ -272,7 +272,7 @@ def cmd_fx_preview(a):
         raise SystemExit(f"no session {a.sid}")
     x, sr = load_audio(sess["audio"])
     if sr != fx.SR:
-        from scipy.signal import resample_poly
+        from .dsp import resample_poly
         x = resample_poly(x, fx.SR, sr).astype(np.float32)
     ctx = 0.5
     a0, b1 = max(0.0, a.t0 - ctx), min(len(x) / fx.SR, a.t1 + ctx)

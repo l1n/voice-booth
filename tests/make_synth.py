@@ -23,10 +23,10 @@ def tts(text, voice=None):
 
 def click(amp=0.25):
     """A mouse/tongue click: a ~1 ms treble tick, louder than the speech peaks but no body."""
-    from scipy.signal import butter, sosfilt
+    from booth.dsp import butter, lfilter
     n = int(0.004 * SR)
     t = np.arange(n) / SR
-    s = sosfilt(butter(4, 4000, "highpass", fs=SR, output="sos"), rng.standard_normal(n)) * np.exp(-t / 0.0006)
+    s = lfilter(*butter(4, 4000, "highpass", fs=SR), rng.standard_normal(n)) * np.exp(-t / 0.0006)
     return (amp * s / np.abs(s).max()).astype(np.float32)
 
 
@@ -44,8 +44,8 @@ def sil(s):
 
 def breath(dur=2.2):
     n = int(dur * SR)
-    from scipy.signal import butter, sosfilt
-    noise = sosfilt(butter(2, [300, 2500], "bandpass", fs=SR, output="sos"), rng.standard_normal(n))
+    from booth.dsp import butter, lfilter
+    noise = lfilter(*butter(2, [300, 2500], "bandpass", fs=SR), rng.standard_normal(n))
     env = np.sin(np.linspace(0, np.pi, n)) ** 2
     return (0.06 * noise * env / np.abs(noise).max()).astype(np.float32)
 

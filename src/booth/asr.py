@@ -8,6 +8,12 @@ from .paths import ROOT, BIN, MODELS
 from .asr_models import VAD, ALL_MODELS, LIVE_PORT
 # BOOTH_NO_GPU=1: whisper on the CPU (CI runners' virtual GPUs are far slower than their CPUs)
 NO_GPU = ["-ng"] if os.environ.get("BOOTH_NO_GPU") == "1" else []
+
+
+def _threads(n):
+    """At most one whisper thread per core: its workers spin while they wait, so asking for more
+    than the machine has (8 on a 3-core CI runner) slows it down a hundredfold."""
+    return max(1, min(n, os.cpu_count() or n))
 # whisper.cpp's own model repos; anything not listed comes from ggerganov/whisper.cpp
 MODEL_URLS = {VAD: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"}
 
@@ -30,7 +36,7 @@ def model_path(name, log=None, on_progress=None):
 
 
 def _to16k(x, sr):
-    from scipy.signal import resample_poly
+    from .dsp import resample_poly
     from math import gcd
     g = gcd(int(sr), 16000)
     return resample_poly(x, 16000 // g, int(sr) // g).astype(np.float32)
@@ -45,7 +51,7 @@ def transcribe(x, sr, model="small.en", vad=True, threads=8, log=None, on_progre
         out = os.path.join(td, "out")
         cmd = [os.path.join(BIN, "whisper-cli"), "-m", model_path(model), "-f", wav,
                "-ojf", "-of", out, "-ml", "1", "-sow", "--dtw", model,
-               "-t", str(threads), "-np", "-sns", "-pp"] + NO_GPU
+               "-t", str(_threads(threads)), "-np", "-sns", "-pp"] + NO_GPU
         if vad:
             cmd += ["--vad", "-vm", model_path(VAD), "-vsd", "300", "-vp", "120"]
         t = time.time()
@@ -86,7 +92,7 @@ class LiveServer:
         self.port = port
         self.proc = subprocess.Popen(
             [os.path.join(BIN, "whisper-server"), "-m", model_path(model), "--port", str(port),
-             "--host", "127.0.0.1", "-t", str(threads), "-sns", "-nt"] + NO_GPU,
+             "--host", "127.0.0.1", "-t", str(_threads(threads)), "-sns", "-nt"] + NO_GPU,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:

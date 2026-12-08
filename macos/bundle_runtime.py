@@ -4,8 +4,7 @@ and rewrite their /nix/store references to paths inside it.
 
     result/bin/python3 -I macos/bundle_runtime.py REPO APP CA_BUNDLE
 
-Only what Booth loads goes in: the packages its modules import, the scipy subpackages those pull
-in, the standard library minus its tests, GUI and database modules, and the libraries all of
+Only what Booth loads goes in: the packages its modules import, the standard library minus its tests, GUI and database modules, and the libraries all of
 that links. Python files are precompiled (hash-checked, so a zip round trip can't make them
 stale) because the signed bundle is read-only.
 
@@ -29,9 +28,13 @@ LIB = os.path.join(RT, "lib")
 RESULT = os.path.join(REPO, "result")
 STORE = "/nix/store/"
 SKIP_DIRS = {"test", "tests", "idlelib", "tkinter", "turtledemo", "ensurepip", "__phello__", "pydoc_data"}
-# standard-library extension modules Booth never loads (each drags in a library or two)
+# standard-library packages and extension modules Booth never loads
+SKIP_STDLIB = {"asyncio", "xmlrpc", "unittest", "_pyrepl", "venv", "sqlite3", "dbm", "wsgiref", "multiprocessing",
+               "lib2to3", "pydoc.py", "doctest.py", "pdb.py", "turtle.py", "_pydecimal.py", "_pyio.py"}
 SKIP_EXT = re.compile(r"^(_test|_ctypes_test|xxlimited|xxsubtype|_xxtestfuzz|_sqlite3|_curses_panel|_dbm|_gdbm|"
-                      r"readline|_tkinter)")
+                      r"readline|_tkinter|_codecs_|_multibytecodec|_asyncio|_multiprocessing|_posixshmem|_lsprof|"
+                      r"_xxinterp|_interp)")
+SKIP_NUMPY = {"f2py", "testing", "typing", "_pyinstaller", "doc", "distutils"}   # build and test tooling
 
 
 def out(*a):
@@ -80,7 +83,7 @@ prefix, ver, site_dir = out(py, "-I", "-c",
 stdlib = os.path.join(prefix, "lib", f"python{ver}")
 copy_file(os.path.join(prefix, "bin", f"python{ver}"), os.path.join(RT, "python", "bin", f"python{ver}"))
 copy_tree(stdlib, os.path.join(RT, "python", "lib", f"python{ver}"),
-          skip=lambda r: r == "site-packages" or r.startswith("config-") or r.endswith((".opt-1.pyc", ".opt-2.pyc"))
+          skip=lambda r: r == "site-packages" or r.startswith("config-") or r.split("/")[0] in SKIP_STDLIB
                          or (r.startswith("lib-dynload/") and SKIP_EXT.match(os.path.basename(r))))
 
 # --- the third-party packages Booth imports (found by importing everything it uses) -------
@@ -109,15 +112,16 @@ for name, mod in list(sys.modules.items()):
     if f.startswith(site + "/"):
         tops.add(os.path.relpath(f, site).split("/")[0])
 print("\n".join(sorted(tops)))
-print("--")
-print("\n".join(sorted({n.split(".")[1] for n in sys.modules if n.startswith("scipy.") and n.count(".") >= 1})))
 '''
 probe = "import re\n" + probe
-tops, scipy_used = (part.split() for part in out(py, "-I", "-c", probe, os.path.join(REPO, "src"), site_dir).split("--"))
+tops = out(py, "-I", "-c", probe, os.path.join(REPO, "src"), site_dir).split()
 SP = os.path.join(RT, "site-packages")
 for t in tops:
     src = os.path.join(site_dir, t)
-    (copy_tree if os.path.isdir(src) else lambda s, d: copy_file(s, d))(src, os.path.join(SP, t))
+    if os.path.isdir(src):
+        copy_tree(src, os.path.join(SP, t), skip=lambda r, t=t: t == "numpy" and r.split("/")[0] in SKIP_NUMPY)
+    else:
+        copy_file(src, os.path.join(SP, t))
 for t in tops:      # the matching .dist-info (importlib.metadata lookups)
     stem = t.split(".")[0].lstrip("_").replace("-", "_").lower()
     for d in glob.glob(os.path.join(site_dir, "*.dist-info")):
@@ -127,16 +131,6 @@ for t in tops:      # the matching .dist-info (importlib.metadata lookups)
 pth_dir = os.path.join(RT, "python", "lib", f"python{ver}", "site-packages")
 os.makedirs(pth_dir, exist_ok=True)
 open(os.path.join(pth_dir, "booth-runtime.pth"), "w").write(os.path.relpath(SP, pth_dir) + "\n")
-# scipy imports its subpackages lazily: keep the ones importing Booth loaded (scipy.signal and
-# what it uses), drop the rest (stats, optimize, sparse, ...)
-dropped = []
-for d in sorted(os.listdir(os.path.join(SP, "scipy"))):
-    full = os.path.join(SP, "scipy", d)
-    if os.path.isdir(full) and not d.startswith("__") and d not in scipy_used:
-        shutil.rmtree(full)
-        dropped.append(d)
-        for k in [k for k in orig if k.startswith(full + "/")]:
-            del orig[k]
 
 # --- tools ---------------------------------------------------------------------------------
 for b in ("whisper-cli", "whisper-server", "ffmpeg", "ffprobe"):
@@ -260,6 +254,7 @@ while todo:
     if args:
         subprocess.run(["install_name_tool", *args, p], check=True, capture_output=True)
         changed += 1
+    subprocess.run(["/usr/bin/strip", "-x", p], check=True, capture_output=True)     # local symbols
     subprocess.run(["codesign", "--force", "--sign", "-", p], check=True, capture_output=True)
 
 # --- certificates, launcher, Booth's sources --------------------------------------------------
@@ -301,13 +296,23 @@ os.makedirs(os.path.join(CODE, "tests"), exist_ok=True)
 shutil.copy(os.path.join(REPO, "tests", "selftest_script.md"), os.path.join(CODE, "tests"))
 shutil.copy(os.path.join(REPO, "LICENSE"), os.path.join(RES, "LICENSE"))
 
-# precompile everything: the bundle is read-only once signed, and hash-checked .pyc files stay
-# valid however the app is copied or zipped (timestamps don't survive every round trip)
-# (in its own process: compileall's workers re-import the main module, i.e. this script)
-r = subprocess.run([sys.executable, "-I", "-m", "compileall", "-q", "-j0", "--invalidation-mode", "unchecked-hash",
-                    os.path.join(RT, "python", "lib"), SP, os.path.join(CODE, "src")], capture_output=True, text=True)
-if r.returncode:
-    print("note: some files didn't compile:", *r.stdout.splitlines()[:6], sep="\n  ")
+# precompile: the bundle is read-only once signed. Python and its packages ship as bytecode only
+# (next to where each .py was; Python imports those without the source), Booth's own code keeps
+# its sources, for readable tracebacks, with hash-checked .pyc files (timestamps don't survive
+# every zip round trip). compileall runs in its own process: its workers re-import the main
+# module, i.e. this script.
+for d in glob.glob(os.path.join(RT, "**", "__pycache__"), recursive=True):
+    shutil.rmtree(d)
+def compile_(*args):
+    r = subprocess.run([sys.executable, "-I", "-m", "compileall", "-q", "-j0", *args], capture_output=True, text=True)
+    if r.returncode:
+        print("note: some files didn't compile:", *r.stdout.splitlines()[:6], sep="\n  ")
+compile_("-b", os.path.join(RT, "python", "lib"), SP)
+for d, _, fs in os.walk(RT):
+    for f in fs:
+        if f.endswith(".py") and os.path.exists(os.path.join(d, f + "c")):
+            os.remove(os.path.join(d, f))
+compile_("--invalidation-mode", "unchecked-hash", os.path.join(CODE, "src"))
 
 # --- report -------------------------------------------------------------------------------------
 left = []
@@ -319,7 +324,6 @@ for dirpath, _, files in os.walk(RT):
             left += [f"{os.path.relpath(p, RT)} -> {d}" for d in deps + rpaths if d.startswith(STORE)]
 size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(RT) for f in fs)
 print(f"python {ver}; packages: {', '.join(tops)}")
-print(f"scipy keeps {', '.join(sorted(scipy_used))}; dropped {', '.join(dropped)}")
 print(f"{len(done)} Mach-O files ({changed} rewritten); {sum(len(fs) for _, _, fs in os.walk(LIB))} libraries in runtime/lib; "
       f"{len(extra_libs)} library paths fixed in Python sources; runtime {size / 1e6:.0f} MB")
 for o in sorted(set(other_refs))[:12]:

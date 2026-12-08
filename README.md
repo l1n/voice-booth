@@ -23,7 +23,7 @@ Booth needs macOS 14 or later on Apple silicon.
 
 **The app.** `Booth-macos-arm64.zip` (from the latest
 [CI run](https://github.com/l1n/voice-booth/actions/workflows/tests.yml)'s artifacts) holds a
-standalone Booth.app (about 245 MB) that carries its own Python, whisper.cpp and ffmpeg. On first
+standalone Booth.app (about 95 MB, a 32 MB download) that carries its own Python, whisper.cpp and ffmpeg. On first
 launch it downloads the speech models (about 640 MB, once). It's signed ad hoc, not notarized,
 so macOS blocks it the first time: open it, then allow it in System Settings ▸ Privacy &
 Security ▸ Open Anyway. For sound effects, get a free
@@ -140,6 +140,7 @@ clips are used by default, and `build/credits.txt` lists the attributions CC-BY 
 
 ```
 result/bin/python3 -I tests/unit_test.py
+result/bin/python3 -I tests/dsp_test.py                   # booth.dsp matches scipy.signal
 result/bin/python3 tests/make_synth.py projects/_synth    # synthetic sessions (macOS `say`)
 ./booth sfx _synth                                        # needs a Freesound token
 result/bin/python3 -I tests/regression.py projects/_synth

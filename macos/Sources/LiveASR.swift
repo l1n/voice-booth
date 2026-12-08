@@ -24,7 +24,8 @@ final class WhisperServer {
         let p = Process()
         p.executableURL = paths.bin.appendingPathComponent("whisper-server")
         p.arguments = ["-m", modelFile.path,
-                       "--port", "\(port)", "--host", "127.0.0.1", "-t", "4", "-sns",
+                       "--port", "\(port)", "--host", "127.0.0.1",
+                       "-t", "\(min(4, ProcessInfo.processInfo.activeProcessorCount))", "-sns",   // never more than the cores
                        // DTW word timing (needs flash attention off): far steadier than token timestamps
                        "--dtw", model, "-nfa"]
             + (ProcessInfo.processInfo.environment["BOOTH_NO_GPU"] == "1" ? ["-ng"] : [])   // CI: CPU only

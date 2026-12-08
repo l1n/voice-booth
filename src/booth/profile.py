@@ -55,7 +55,7 @@ def ltas(x, sr=SR, chunk_s=30.0):
 
 def speech_psd(x, sr=SR, chunk_s=30.0):
     """Average power spectrum (f, S) over the speech frames of x (4096-point, ~12 Hz bins at 48 kHz)."""
-    from scipy.signal import stft
+    from .dsp import stft
     x = np.asarray(x, np.float32)
     nper = 4096
     acc_p, acc_n = None, 0
@@ -73,7 +73,7 @@ def speech_psd(x, sr=SR, chunk_s=30.0):
         seg = x[s0: s0 + step + nper]
         if len(seg) < nper * 2:
             continue
-        f, _, Z = stft(seg, sr, nperseg=nper, noverlap=nper - hop, window="hann", padded=False, boundary=None)
+        f, _, Z = stft(seg, sr, nperseg=nper, noverlap=nper - hop)
         P = np.abs(Z) ** 2
         k0 = s0 // hop
         keep = (edb[k0: k0 + P.shape[1]] > thr) if k0 + P.shape[1] <= len(edb) else \
@@ -183,7 +183,7 @@ def praat_voice(x, sr=SR, max_seconds=180.0):
         from parselmouth.praat import call
     except ImportError:
         return None
-    from scipy.signal import resample_poly
+    from .dsp import resample_poly
     y = _speech_chunks(x, sr, max_seconds)
     if sr != 22050:                                                     # -> 22.05 kHz like the trainer
         from math import gcd
@@ -403,7 +403,7 @@ def correction(cur, prof):
 
 
 def fir(corr_db, numtaps=2047, sr=SR):
-    from scipy.signal import firwin2
+    from .dsp import firwin2
     nyq = sr / 2
     fr = np.concatenate([[0.0], BANDS / nyq, [1.0]])
     g = 10 ** (np.concatenate([[corr_db[0]], corr_db, [corr_db[-1]]]) / 20)
@@ -412,12 +412,12 @@ def fir(corr_db, numtaps=2047, sr=SR):
 
 def eq_match(x, prof, sr=SR, amount=1.0, log=None):
     """Return (x matched to the profile, report dict). amount scales the correction (0..1)."""
-    from scipy.signal import oaconvolve
+    from .dsp import oaconvolve
     cur = ltas(x, sr)
     corr = correction(cur, prof) * float(amount)
     h = fir(corr, sr=sr)
     d = (len(h) - 1) // 2
-    y = oaconvolve(x, h, mode="full")[d: d + len(x)].astype(np.float32)
+    y = oaconvolve(x, h)[d: d + len(x)].astype(np.float32)
     after = ltas(y, sr)
     tgt = np.array([np.nan if v is None else v for v in prof["voice_db"]], float)
     band = (BANDS >= 100) & (BANDS <= 10000)

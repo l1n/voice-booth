@@ -50,7 +50,7 @@ def assemble_voice(project, analysis, fade=0.012):
         if e["session"] not in cache:
             x, sr = load_audio(sessions[e["session"]]["audio"])
             if sr != SR:
-                from scipy.signal import resample_poly
+                from .dsp import resample_poly
                 x, sr = resample_poly(x, SR, sr).astype(np.float32), SR
             cache[e["session"]] = x
         x = cache[e["session"]]
@@ -341,11 +341,11 @@ def spatialize(seg, az):
     s = abs(np.sin(th))
     if s < 0.02:
         return np.stack([seg, seg], axis=1)
-    from scipy.signal import butter, sosfilt
+    from .dsp import butter, lfilter
     d = int(round(0.0875 / 343.0 * (abs(th) + s) * SR))            # up to ~0.66 ms
     fc = 18000.0 * (1 - s) + 2200.0 * s
-    sos = butter(2, min(fc, 0.45 * SR) / (SR / 2), btype="low", output="sos")
-    far = (1 - 0.65 * s) * seg + 0.65 * s * sosfilt(sos, seg).astype(np.float32)
+    b, a = butter(2, min(fc, 0.45 * SR) / (SR / 2), btype="low")
+    far = (1 - 0.65 * s) * seg + 0.65 * s * lfilter(b, a, seg).astype(np.float32)
     g_near, g_far = 10 ** (1.5 * s / 20), 10 ** (-7.0 * s / 20)
     norm = 1.0 / np.sqrt((g_near ** 2 + g_far ** 2) / 2)
     near = seg * (g_near * norm)

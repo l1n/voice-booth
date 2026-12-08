@@ -12,28 +12,13 @@
       runtimeFor = pkgs:
         let
           py = pkgs.python3.withPackages (ps: with ps; [
-            numpy scipy soundfile sounddevice noisereduce rapidfuzz
+            numpy soundfile sounddevice rapidfuzz
+            scipy   # tests only: tests/dsp_test.py checks booth.dsp against it (the app doesn't ship it)
             # Praat's analyses (pitch, harmonicity, CPPS) for mic profiles. Its test suite needs
             # `future`, which this nixpkgs doesn't support on Python 3.13; the import check still runs.
             (parselmouth.overridePythonAttrs (_: { doCheck = false; nativeCheckInputs = [ ]; }))
           ]);
-          # Audio only: Booth uses ffmpeg's built-in audio filters and codecs, plus LAME (MP3
-          # export) and Opus. Dropping the video, TLS and font libraries keeps the app small.
-          ffmpeg = (pkgs.ffmpeg-headless.override {
-            withHeadlessDeps = false;    # off by default: every external codec, TLS, fonts, video
-            buildFfmpeg = true;
-            buildFfprobe = true;
-            buildAvcodec = true;
-            buildAvfilter = true;
-            buildAvformat = true;
-            buildAvutil = true;
-            buildSwresample = true;
-            buildSwscale = true;
-            withSafeBitstreamReader = true;
-            withMp3lame = true;
-            withOpus = true;
-            withZlib = true;
-          }).overrideAttrs { doCheck = false; };   # its tests assume the video helpers
+          ffmpeg = pkgs.callPackage ./nix/ffmpeg-audio.nix { };   # audio only (see that file)
         in [ py pkgs.whisper-cpp ffmpeg ];
     in {
       devShells = forAll (pkgs: { default = pkgs.mkShell { packages = runtimeFor pkgs; }; });

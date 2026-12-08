@@ -15,7 +15,7 @@ Each detection is graded:
   weak    -> only makes a backward jump cheaper for the aligner (harmless if wrong)
 """
 import numpy as np
-from scipy.signal import butter, sosfilt
+from .dsp import butter, lfilter
 
 HOP_S = 0.0025  # 2.5 ms analysis hop
 
@@ -30,8 +30,8 @@ def features(x, sr):
     n = len(x) // hop
     if n < 200:
         return None
-    hp = sosfilt(butter(4, 1500, "highpass", fs=sr, output="sos"), x)
-    lp = sosfilt(butter(4, 900, "lowpass", fs=sr, output="sos"), x)
+    hp = lfilter(*butter(4, 1500, "highpass", fs=sr), x)
+    lp = lfilter(*butter(4, 900, "lowpass", fs=sr), x)
     r_hp = np.sqrt((_frames(hp, hop, n) ** 2).mean(1) + 1e-14)
     r_lp = np.sqrt((_frames(lp, hop, n) ** 2).mean(1) + 1e-14)
     pk = np.abs(_frames(x, hop, n)).max(1)
@@ -109,6 +109,6 @@ def synth_clap(sr, amp=0.7, seed=0):
     t = np.arange(n) / sr
     env = np.exp(-t / 0.012) + 0.03 * np.exp(-t / 0.08)
     env[: int(0.0015 * sr)] *= np.linspace(0, 1, int(0.0015 * sr))
-    noise = sosfilt(butter(2, [800, 9000], "bandpass", fs=sr, output="sos"), rng.standard_normal(n))
+    noise = lfilter(*butter(2, [800, 9000], "bandpass", fs=sr), rng.standard_normal(n))
     s = noise * env
     return (amp * s / np.abs(s).max()).astype(np.float32)
