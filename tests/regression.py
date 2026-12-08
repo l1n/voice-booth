@@ -12,7 +12,8 @@ a = process.analyze(P, model="base.en", log=lambda *_: None)
 v, _ = render.assemble_voice(P, a)
 got = " ".join(w["text"] for w in asr.transcribe(v, 48000, model="base.en")).lower()
 exp = " ".join([m.L1, m.L2, m.L3, m.L4, m.L5]).lower()
-srcs = json.load(open(os.path.join(P, "build", "sfx.json")))["sources"]
+sp = os.path.join(P, "build", "sfx.json")       # from `booth sfx` (needs a Freesound token); optional
+srcs = json.load(open(sp))["sources"] if os.path.exists(sp) else {}
 out = render.build_final(P, a, attach_sources(a["sfx_plan"], srcs), out_name="master", fmt="mp3")
 meas = render.measure(out)
 first_word = next(t for t in a["word_times"] if t)[0]

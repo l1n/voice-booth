@@ -1,4 +1,8 @@
+<p align="center"><img src="docs/icon.png" width="128" alt=""></p>
+
 # voice-booth
+
+[![tests](https://github.com/l1n/voice-booth/actions/workflows/tests.yml/badge.svg)](https://github.com/l1n/voice-booth/actions/workflows/tests.yml)
 
 A recording booth for performing scripts, for macOS. Booth shows the whole script as a
 teleprompter that follows your voice, works out which reading of each line to keep (re-read
@@ -9,18 +13,22 @@ Everything runs on your machine: whisper.cpp for speech recognition, ffmpeg and
 numpy/scipy for audio, and Praat (through parselmouth) for voice measures, all from a
 pinned Nix runtime.
 
+![Recording: the script follows your voice, with a waveform under each line you've read](docs/recording.png)
+
+![Review: the master as text, with a pending cut, a corrected word and an effect](docs/review.png)
+
 ## Getting started
 
 You need macOS 14 or later on Apple silicon, [Nix](https://nixos.org/download) with flakes,
 and Xcode (for the Swift compiler).
 
 ```
+./booth models     # builds the Nix runtime, then downloads the whisper models (~640 MB, once)
 macos/build.sh     # builds Booth.app next to this README
 open Booth.app
 ```
 
-`./booth` (the command line, which the app also uses) builds the Nix runtime the first time
-it runs, and whisper models download into `models/` when first needed. For sound effects,
+The app runs the pipeline through `./booth` in this folder, so keep it here. For sound effects,
 get a free [Freesound API token](https://freesound.org/apiv2/apply/) and put it in
 `.freesound_key` or `$FREESOUND_TOKEN`.
 
@@ -105,6 +113,11 @@ result/bin/python3 -I tests/edits_test.py projects/_synth
 Booth.app/Contents/MacOS/Booth --selftest
 ```
 
+## Platforms
+
+Booth.app needs macOS. The pipeline and the terminal recorder (`./booth rec`) use the same
+flake on Linux (x86_64 and aarch64), where CI builds the runtime and runs the unit tests.
+
 ## Layout
 
 ```
@@ -115,3 +128,7 @@ tests/             synthetic project, regression and unit tests
 projects/          your projects (git-ignored)
 profiles/          your mic profiles (git-ignored)
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

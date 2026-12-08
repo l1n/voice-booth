@@ -221,6 +221,13 @@ def cmd_export(a):
     progress.report(1.0)
 
 
+def cmd_models(a):
+    """Download the whisper models Booth uses (about 640 MB, once)."""
+    from . import asr
+    for name in asr.ALL_MODELS:
+        print("ok  ", asr.model_path(name))
+
+
 def cmd_import_audio(a):
     """Add an audio file recorded elsewhere as a new session of a project."""
     import subprocess, time as _t
@@ -314,6 +321,8 @@ def main(argv=None):
     s.add_argument("--end", type=float, help="... to here")
     s.add_argument("--genre", default="Audio Roleplay")
     s.set_defaults(fn=cmd_export)
+    s = sub.add_parser("models", help="download the whisper models (once, about 640 MB)")
+    s.set_defaults(fn=cmd_models)
     s = sub.add_parser("import-audio", help="add an audio file recorded elsewhere as a session")
     s.add_argument("name"); s.add_argument("file"); s.set_defaults(fn=cmd_import_audio)
     s = sub.add_parser("fx-preview", help="audition an effect on a stretch of a session")

@@ -1,0 +1,84 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS (pipeline + Booth.app)
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nixbuild/nix-quick-install-action@v36
+      # The Nix store is cached (keyed on the flake), and saved right after the runtime builds so
+      # a failing test doesn't throw the build away.
+      - name: Restore the Nix store
+        id: nix-cache
+        uses: nix-community/cache-nix-action/restore@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache whisper models
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: whisper-models-v1
+      - name: Build the runtime
+        run: nix build .#runtime -o result
+      - name: Save the Nix store
+        if: steps.nix-cache.outputs.hit-primary-key != 'true'
+        uses: nix-community/cache-nix-action/save@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          gc-max-store-size: 1G      # keeps only what `result` needs (it's a GC root)
+      - name: Download whisper models
+        run: ./booth models
+      - name: Unit tests
+        run: result/bin/python3 -I tests/unit_test.py
+      - name: Synthetic project (macOS say)
+        run: result/bin/python3 tests/make_synth.py projects/_synth
+      - name: Regression (take resolution, mix, master)
+        run: result/bin/python3 -I tests/regression.py projects/_synth
+      - name: Review editor, mic profile, outro
+        run: result/bin/python3 -I tests/edits_test.py projects/_synth
+      - name: Build Booth.app
+        run: DEVELOPER_DIR_XCODE="$(xcode-select -p)" macos/build.sh
+      - name: Booth.app selftest
+        run: Booth.app/Contents/MacOS/Booth --selftest
+
+  linux:
+    name: Linux (pipeline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nixbuild/nix-quick-install-action@v36
+      # The Nix store is cached (keyed on the flake), and saved right after the runtime builds so
+      # a failing test doesn't throw the build away.
+      - name: Restore the Nix store
+        id: nix-cache
+        uses: nix-community/cache-nix-action/restore@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build the runtime
+        run: nix build .#runtime -o result
+      - name: Save the Nix store
+        if: steps.nix-cache.outputs.hit-primary-key != 'true'
+        uses: nix-community/cache-nix-action/save@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          gc-max-store-size: 1G      # keeps only what `result` needs (it's a GC root)
+      - name: Unit tests
+        run: result/bin/python3 -I tests/unit_test.py
+      - name: Parse a script
+        run: |
+          mkdir -p "$RUNNER_TEMP/p" && cp tests/test_script.md "$RUNNER_TEMP/p/script.md"
+          ./booth export-script "$RUNNER_TEMP/p" | result/bin/python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d['items']), 'items,', len(d['words']), 'words'); assert len(d['words']) > 50"

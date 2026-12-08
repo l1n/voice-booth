@@ -7,13 +7,25 @@ import soundfile as sf
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.path.join(ROOT, "result", "bin")
 MODELS = os.path.join(ROOT, "models")
-VAD_MODEL = os.path.join(MODELS, "ggml-silero-v5.1.2.bin")
+VAD = "silero-v5.1.2"
+# whisper.cpp's own model repos; anything not listed comes from ggerganov/whisper.cpp
+MODEL_URLS = {VAD: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin"}
+ALL_MODELS = ("base.en", "small.en", VAD)          # live tracking, offline transcription, VAD
 
 _SKIP = re.compile(r"^[\[(*].*[\])*]$")  # [BLANK_AUDIO], (laughing), *sighs*
 
 
-def model_path(name):
-    return os.path.join(MODELS, f"ggml-{name}.bin")
+def model_path(name, log=None):
+    """models/ggml-<name>.bin, downloaded the first time it's needed."""
+    p = os.path.join(MODELS, f"ggml-{name}.bin")
+    if not os.path.exists(p):
+        url = MODEL_URLS.get(name, f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{name}.bin")
+        os.makedirs(MODELS, exist_ok=True)
+        (log or print)(f"downloading whisper model {name} ({url}) …")
+        tmp = p + ".part"
+        urllib.request.urlretrieve(url, tmp)
+        os.replace(tmp, p)
+    return p
 
 
 def _to16k(x, sr):
@@ -33,8 +45,8 @@ def transcribe(x, sr, model="small.en", vad=True, threads=8, log=None, on_progre
         cmd = [os.path.join(BIN, "whisper-cli"), "-m", model_path(model), "-f", wav,
                "-ojf", "-of", out, "-ml", "1", "-sow", "--dtw", model,
                "-t", str(threads), "-np", "-sns", "-pp"]
-        if vad and os.path.exists(VAD_MODEL):
-            cmd += ["--vad", "-vm", VAD_MODEL, "-vsd", "300", "-vp", "120"]
+        if vad:
+            cmd += ["--vad", "-vm", model_path(VAD), "-vsd", "300", "-vp", "120"]
         t = time.time()
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, bufsize=1)
         err = []

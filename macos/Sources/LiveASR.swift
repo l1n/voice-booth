@@ -15,6 +15,11 @@ final class WhisperServer {
 
     func start() throws {
         if isRunning { return }
+        let modelFile = root.appendingPathComponent("models/ggml-\(model).bin")
+        guard FileManager.default.fileExists(atPath: modelFile.path) else {
+            throw NSError(domain: "Booth", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "The whisper model isn't downloaded yet. Run `./booth models` in the voice-booth folder (once, about 640 MB)."])
+        }
         port = WhisperServer.freePort()
         let p = Process()
         p.executableURL = root.appendingPathComponent("result/bin/whisper-server")

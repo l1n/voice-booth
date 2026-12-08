@@ -6,18 +6,21 @@
 
   outputs = { self, nixpkgs }:
     let
-      system = "aarch64-darwin";
-      pkgs = import nixpkgs { inherit system; };
-      py = pkgs.python3.withPackages (ps: with ps; [
-        numpy scipy soundfile sounddevice noisereduce rapidfuzz
-        # Praat's analyses (pitch, harmonicity, CPPS) for mic profiles. Its test suite needs
-        # `future`, which this nixpkgs doesn't support on Python 3.13; the import check still runs.
-        (parselmouth.overridePythonAttrs (_: { doCheck = false; nativeCheckInputs = [ ]; }))
-      ]);
-      runtime = [ py pkgs.whisper-cpp pkgs.ffmpeg-headless ];
+      # Booth.app is macOS-only; the pipeline and terminal recorder also run on Linux.
+      systems = [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ];
+      forAll = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
+      runtimeFor = pkgs:
+        let
+          py = pkgs.python3.withPackages (ps: with ps; [
+            numpy scipy soundfile sounddevice noisereduce rapidfuzz
+            # Praat's analyses (pitch, harmonicity, CPPS) for mic profiles. Its test suite needs
+            # `future`, which this nixpkgs doesn't support on Python 3.13; the import check still runs.
+            (parselmouth.overridePythonAttrs (_: { doCheck = false; nativeCheckInputs = [ ]; }))
+          ]);
+        in [ py pkgs.whisper-cpp pkgs.ffmpeg-headless ];
     in {
-      devShells.${system}.default = pkgs.mkShell { packages = runtime; };
+      devShells = forAll (pkgs: { default = pkgs.mkShell { packages = runtimeFor pkgs; }; });
       # `booth` wrapper runs the in-tree sources (so edits apply without a rebuild).
-      packages.${system}.runtime = pkgs.buildEnv { name = "voice-booth-runtime"; paths = runtime; };
+      packages = forAll (pkgs: { runtime = pkgs.buildEnv { name = "voice-booth-runtime"; paths = runtimeFor pkgs; }; });
     };
 }

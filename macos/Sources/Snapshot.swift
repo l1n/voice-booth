@@ -53,9 +53,9 @@ enum Snapshot {
         let at = min(d.words.count, (target?.w0 ?? 0) + 3)
         m.heard = d.words[max(0, at - 9)..<at].joined(separator: " ")
         let cur = d.items.firstIndex { $0.id == m.currentItem } ?? 0
-        let slice = Array(d.items[max(0, cur - 6)..<min(d.items.count, cur + 9)])
+        let slice = Array(d.items[max(0, cur - 5)..<min(d.items.count, cur + 6)])
         let view = VStack(spacing: 0) {
-            TopBar()
+            TopBar().fixedSize(horizontal: false, vertical: true)
             Divider()
             VStack(alignment: .leading, spacing: m.fontSize * 0.45) {
                 ForEach(slice) { ItemRow(item: $0) }
@@ -63,20 +63,34 @@ enum Snapshot {
             .padding(.horizontal, 36).padding(.vertical, 20)
             .frame(maxWidth: 940, alignment: .leading)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .clipped()
             Divider()
-            StatusBar()
+            StatusBar().fixedSize(horizontal: false, vertical: true)
         }
         .environmentObject(m)
         .frame(width: 1280, height: 860)
         .background(Color(nsColor: .windowBackgroundColor))
-        let r = ImageRenderer(content: view)
-        r.scale = 1.5
-        guard let img = r.nsImage, let tiff = img.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else { print("render failed"); return false }
-        do { try png.write(to: URL(fileURLWithPath: path)) } catch { print(error); return false }
-        print("wrote \(path)")
-        return true
+        let host = NSHostingView(rootView: view)
+        let win = window(host, width: 1280, height: 860)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        host.layoutSubtreeIfNeeded()
+        defer { win.close() }
+        return capture(host, path)
+    }
+
+    /// An offscreen window in the light appearance (so screenshots look the same whatever the
+    /// system's setting, and native controls draw properly).
+    @MainActor
+    static func window(_ host: NSView, width: CGFloat, height: CGFloat) -> NSWindow {
+        NSApp.appearance = NSAppearance(named: .aqua)
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.titled, .resizable],
+                           backing: .buffered, defer: false)
+        win.appearance = NSAppearance(named: .aqua)
+        win.isOpaque = true
+        win.backgroundColor = .windowBackgroundColor
+        win.contentView = host
+        win.layoutIfNeeded()
+        return win
     }
 
     /// `Booth --snapshot-editor out.png [project]`: the review editor in an offscreen window,
@@ -91,10 +105,8 @@ enum Snapshot {
         guard m.editor.transcript != nil else { print("no transcript"); return false }
         m.pane = .review
         let host = NSHostingView(rootView: ContentView().environmentObject(m))
-        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820), styleMask: [.titled, .resizable],
-                           backing: .buffered, defer: false)
-        win.contentView = host
-        win.layoutIfNeeded()
+        let win = window(host, width: 1280, height: 820)
+        defer { win.close() }
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         let ed = m.editor
         let w = ed.words
