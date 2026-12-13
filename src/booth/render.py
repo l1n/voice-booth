@@ -685,8 +685,12 @@ def export_range(project, dest, start, end, artist=None, genre="Audio Roleplay",
 
 def sfx_preview(project, manifest, log=None):
     """Render just the SFX bus (as it would sit under a -20 LUFS voice) to listen to
-    the layout. Brought up to -20 LUFS for audibility, true-peak limited."""
-    dur = max((m.get("until") or (m["at"] + m.get("maxlen", 5))) for m in manifest if m.get("sfx")) + 2.0
+    the layout. Brought up to -20 LUFS for audibility, true-peak limited. None if no
+    placement has a clip (nothing to hear)."""
+    ends = [(m.get("until") or (m["at"] + m.get("maxlen", 5))) for m in manifest if m.get("sfx")]
+    if not ends:
+        return None
+    dur = max(ends) + 2.0
     bus, used = build_sfx_bus(project, manifest, dur, log=log)
     with tempfile.TemporaryDirectory() as td:
         raw = os.path.join(td, "bus.wav")

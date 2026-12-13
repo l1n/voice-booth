@@ -81,6 +81,15 @@ final class EditorModel: NSObject, ObservableObject {
     @Published private(set) var selected: [Int] = []     // word indices
     @Published private(set) var playing = false
     @Published private(set) var playhead: Double = 0
+    /// Playback speed for relistening (pitch kept). Remembered between launches.
+    @Published var rate: Float = EditorModel.savedRate {
+        didSet { UserDefaults.standard.set(rate, forKey: "playbackRate"); player?.rate = rate }
+    }
+    static let rates: [Float] = [1, 1.25, 1.5, 1.75, 2]
+    private static var savedRate: Float {
+        let r = UserDefaults.standard.float(forKey: "playbackRate")
+        return rates.contains(r) ? r : 1
+    }
     @Published var status = ""
     @Published private(set) var profiles: [String] = []
     @Published private(set) var profile: String?
@@ -400,6 +409,8 @@ final class EditorModel: NSObject, ObservableObject {
         }
         skips = sk
         stopAt = end
+        p.enableRate = true
+        p.rate = rate
         p.currentTime = max(0, t)
         p.play()
         player = p
@@ -419,6 +430,12 @@ final class EditorModel: NSObject, ObservableObject {
     }
 
     func seek(to t: Double) { player?.currentTime = max(0, t - 0.1); stopAt = nil }
+
+    /// One step faster (+1) or slower (-1) through `rates`.
+    func stepRate(_ dir: Int) {
+        let i = EditorModel.rates.firstIndex(of: rate) ?? 0
+        rate = EditorModel.rates[max(0, min(EditorModel.rates.count - 1, i + dir))]
+    }
 
     func stop() {
         timer?.invalidate(); timer = nil
@@ -649,6 +666,8 @@ final class TranscriptTextView: NSTextView {
         case 49: MainActor.assumeIsolated { ed.togglePlay() }              // space
         case 36, 76: MainActor.assumeIsolated { ed.promptForText() }       // return
         case 53: MainActor.assumeIsolated { ed.stop() }                    // esc
+        case 30: MainActor.assumeIsolated { ed.stepRate(1) }               // ]  faster
+        case 33: MainActor.assumeIsolated { ed.stepRate(-1) }              // [  slower
         default: super.keyDown(with: e)
         }
     }
@@ -746,7 +765,7 @@ struct EditorView: View {
             }
             Divider()
             HStack(spacing: 14) {
-                Text(ed.status.isEmpty ? "Select words, then: ⌫ cut/restore · ↩ fix text · Space play · right-click for effects & outro · ⌘Z undo" : ed.status)
+                Text(ed.status.isEmpty ? "Select words, then: ⌫ cut/restore · ↩ fix text · Space play · [ ] speed · right-click for effects & outro · ⌘Z undo" : ed.status)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text(ed.selectionSummary).foregroundStyle(.secondary).monospacedDigit()
@@ -763,6 +782,13 @@ struct EditorView: View {
                 .help("Play the selection, or from it (Space)").disabled(ed.masterURL == nil)
             Text("\(timeString(ed.playhead)) / \(timeString(ed.transcript?.duration ?? 0))")
                 .monospacedDigit().foregroundStyle(.secondary)
+            Menu {
+                ForEach(EditorModel.rates, id: \.self) { r in
+                    Button { ed.rate = r } label: { if ed.rate == r { Label(rateLabel(r), systemImage: "checkmark") } else { Text(rateLabel(r)) } }
+                }
+            } label: { Text(rateLabel(ed.rate)).monospacedDigit() }
+                .menuStyle(.borderlessButton).fixedSize()
+                .help("Playback speed, pitch kept ([ slower, ] faster)")
             Divider().frame(height: 18)
             Button { ed.toggleCut() } label: { Label("Cut", systemImage: "scissors") }.disabled(ed.selected.isEmpty)
             Menu {
@@ -802,4 +828,9 @@ struct EditorView: View {
                 .help("Open the full review report in your browser").disabled(m.reviewURL == nil)
         }
     }
+}
+
+/// "1×", "1.25×"
+func rateLabel(_ r: Float) -> String {
+    (r == r.rounded() ? String(Int(r)) : String(format: "%g", r)) + "×"
 }

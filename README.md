@@ -48,8 +48,10 @@ Start a project from a [scriptbin.works](https://scriptbin.works) link or a Mark
 
 | Notation | Meaning |
 |---|---|
-| `[...]` | the listener's line: a pause |
+| `[...]` or `<...>` | the listener's line: a pause |
 | `[SFX: door opens]` | a sound effect, sourced from Freesound |
+| `[sits down, rain sfx]`, `[phone starts buzzing]` | also sound effects, in scripts that don't write `SFX:` |
+| `[rain sfx ends]`, `[sfx pause]` | the running sound stops |
 | `[laughs]` | a non-verbal for you to perform |
 | `(softly)` | a tone note for the line |
 | `*word*` | emphasis |
@@ -119,8 +121,10 @@ yours to read or change.
 ## Sound effects
 
 Cues map to a small set of sound roles (doors and footsteps, clothing, sheets, bed, rain,
-fireplace, café), each sourced once so repeated cues sound consistent. Tempo words in a
-cue (slow, faster) change the playback rate. Add your own roles in `sfxroles.local.json`;
+fireplace, café), each sourced once so repeated cues sound consistent. A bed (rain, a
+fireplace) runs until the next cue or a stop; incidental sounds (a phone buzzing, a zipper,
+pouring, a knock) play over it. Tempo words in the cue's bracket (slow, faster, quicker)
+change the playback rate. Add your own roles in `sfxroles.local.json`;
 the format is in [`src/booth/sfxroles.py`](src/booth/sfxroles.py). Only CC0 and CC-BY
 clips are used by default, and `build/credits.txt` lists the attributions CC-BY requires.
 

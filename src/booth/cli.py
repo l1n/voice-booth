@@ -88,7 +88,10 @@ def cmd_sfx(a):
         from .process import attach_sources
         prev_plan = plan if os.path.exists(ap) else process.nominal_plan(p)
         out = render.sfx_preview(p, attach_sources(prev_plan, srcs), log=print)
-        print("preview  -> " + out + ("" if os.path.exists(ap) else "   (estimated timing; re-run after recording)"))
+        if out is None:
+            print("preview  -> (none: no sound effects to place)")
+        else:
+            print("preview  -> " + out + ("" if os.path.exists(ap) else "   (estimated timing; re-run after recording)"))
     if os.path.exists(ap):
         _write_review(p, json.load(open(ap)))
 

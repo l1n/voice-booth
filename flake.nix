@@ -19,7 +19,12 @@
             (parselmouth.overridePythonAttrs (_: { doCheck = false; nativeCheckInputs = [ ]; }))
           ]);
           ffmpeg = pkgs.callPackage ./nix/ffmpeg-audio.nix { };   # audio only (see that file)
-        in [ py pkgs.whisper-cpp ffmpeg ];
+          # DTW word timing aborts the whole process on a segment shorter than its median
+          # filter (~0.16 s), which a rolling live window hits every few minutes
+          whisper = pkgs.whisper-cpp.overrideAttrs (o: {
+            patches = (o.patches or [ ]) ++ [ ./nix/whisper-dtw-short-segment.patch ];
+          });
+        in [ py whisper ffmpeg ];
     in {
       devShells = forAll (pkgs: { default = pkgs.mkShell { packages = runtimeFor pkgs; }; });
       # `booth` wrapper runs the in-tree sources (so edits apply without a rebuild).

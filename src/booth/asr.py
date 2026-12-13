@@ -90,19 +90,27 @@ class LiveServer:
 
     def __init__(self, model="base.en", port=LIVE_PORT, threads=4):
         self.port = port
-        self.proc = subprocess.Popen(
-            [os.path.join(BIN, "whisper-server"), "-m", model_path(model), "--port", str(port),
-             "--host", "127.0.0.1", "-t", str(_threads(threads)), "-sns", "-nt"] + NO_GPU,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(100):
+        self.cmd = [os.path.join(BIN, "whisper-server"), "-m", model_path(model), "--port", str(port),
+                    "--host", "127.0.0.1", "-t", str(_threads(threads)), "-sns", "-nt"] + NO_GPU
+        self._start(wait=True)
+
+    def _start(self, wait):
+        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.started = time.monotonic()
+        for _ in range(100 if wait else 0):
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=0.5)
+                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=0.5)
                 break
             except Exception:
                 time.sleep(0.15)
 
     def text(self, x, sr):
         import io
+        if self.proc.poll() is not None:
+            # it died: bring it back (this window is lost while the model loads)
+            if time.monotonic() - self.started > 2:
+                self._start(wait=False)
+            return ""
         buf = io.BytesIO()
         sf.write(buf, _to16k(x, sr), 16000, format="WAV", subtype="PCM_16")
         boundary = uuid.uuid4().hex

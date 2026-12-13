@@ -128,13 +128,14 @@ def silence_map(x, sr, t0, t1, cap, floor_db, frame=0.02):
 
 
 # SFX planning ---------------------------------------------------------------
-from .sfxroles import ROLES, STOP_RE, roles_for
+from .sfxroles import ROLES, STOP_RE, is_overlay, roles_for
 
 
 def plan_sfx(items, words, wt, duration):
     """Timed SFX placements. Each cue -> one or more role layers at its anchor time.
-    Loops run until the next cue or a stop marker (e.g. "catching breath"; see sfxroles.py);
-    any new cue ends running loops (it restates the scene)."""
+    Loops run until the next cue or a stop marker (e.g. "catching breath", "sfx ends"; see
+    sfxroles.py); any new cue ends running loops (it restates the scene), except one that only
+    plays incidental sounds (overlay roles: a phone buzzing, a zipper)."""
     by_item = {}
     for gi, w in enumerate(words):
         by_item.setdefault(w["item"], []).append((w["i"], gi))
@@ -163,8 +164,10 @@ def plan_sfx(items, words, wt, duration):
             if pt is None and nt is None:
                 continue
             at = 0.3 if pt is None else (pt + 0.3 if nt is None else pt + min(0.4, (nt - pt) * 0.35))
+            ctx = it["raw"].strip("[] ")
             for c in it["cues"]:
-                events.append((at, "cue", {"item": it["id"], "pos": pos, "text": c}))
+                kind = "stop" if STOP_RE.search(c) else "cue"
+                events.append((at, kind, {"item": it["id"], "pos": pos, "text": c, "context": ctx}))
             if not it["cues"]:
                 txt = " ".join(it.get("nonverbals", [])) + " " + it.get("scene", "")
                 if STOP_RE.search(txt):
@@ -172,20 +175,27 @@ def plan_sfx(items, words, wt, duration):
         elif it["kind"] == "say" and it.get("inline") and it["id"] in by_item:
             toks = by_item[it["id"]]
             for inl in it["inline"]:
+                ctx = "; ".join(inl.get("cues", []) + inl.get("nonverbals", []) + [inl.get("scene", "")])
                 for c in inl.get("cues", []):
                     gi = next((g for (i, g) in toks if i >= inl["at_word"]), toks[-1][1])
                     at = t_of(gi, "t0")
                     if at is not None:
-                        events.append((max(0.0, at - 0.05), "cue", {"item": it["id"], "pos": pos, "text": c}))
+                        kind = "stop" if STOP_RE.search(c) else "cue"
+                        events.append((max(0.0, at - 0.05), kind,
+                                       {"item": it["id"], "pos": pos, "text": c, "context": ctx}))
     events.sort(key=lambda e: e[0])
+    layers = [roles_for(ev["text"], ev.get("context", "")) if kind == "cue" else [] for _, kind, ev in events]
+    # what ends a running loop: a stop marker, or a cue that isn't only incidental sounds
+    ends = [kind == "stop" or not ls or not all(is_overlay(r) for r, _ in ls)
+            for (_, kind, _), ls in zip(events, layers)]
 
     plan, use_count = [], {}
     for n, (at, kind, ev) in enumerate(events):
         if kind != "cue":
             continue
-        nxt = next((e[0] for e in events[n + 1:] if e[0] > at + 0.2), None)
-        stop_next = next((e for e in events[n + 1:] if e[0] > at + 0.2), None)
-        for role, rate in roles_for(ev["text"]):
+        stop_next = next((e for e, end in zip(events[n + 1:], ends[n + 1:]) if end and e[0] > at + 0.2), None)
+        nxt = stop_next[0] if stop_next else None
+        for role, rate in layers[n]:
             spec = ROLES[role]
             pl = {"id": len(plan), "item": ev["item"], "pos": ev["pos"], "text": ev["text"],
                   "role": role, "kind": spec["kind"], "rate": rate, "gain_db": spec["gain"],

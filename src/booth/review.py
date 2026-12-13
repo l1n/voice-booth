@@ -67,7 +67,9 @@ def build(project, analysis, sfx=None, audio_rel=None):
                 f" — {html.escape(str(c.get('user')))} ({html.escape(str(c.get('license') or ''))})</li>"
                 for c in seen.values()) + "</ul>"
 
-    audio_block = (f"<audio id=player controls src='{html.escape(audio_rel)}'></audio>"
+    speeds = "".join(f"<option value={r}>{r:g}&times;</option>" for r in (1, 1.25, 1.5, 1.75, 2))
+    audio_block = (f"<div class=play><audio id=player controls src='{html.escape(audio_rel)}'></audio>"
+                   f"<select id=rate title='Playback speed, pitch kept ([ slower, ] faster)'>{speeds}</select></div>"
                    if audio_rel else "<em>No master rendered yet — run <code>booth render</code>.</em>")
 
     stats = (f"{cov}/{tot} script words recorded &middot; {len(sess)} session(s) &middot; "
@@ -102,7 +104,9 @@ _TEMPLATE = """<!DOCTYPE html><html><head><meta charset=utf-8>
 body{{font:15px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:0;background:#15161a;color:#e7e7ea}}
 header{{position:sticky;top:0;background:#1c1d23;padding:14px 22px;border-bottom:1px solid #30323b;z-index:5}}
 h1{{font-size:18px;margin:0 0 6px}} .stats{{color:#9aa0ad;font-size:13px}}
-audio{{width:100%;margin-top:10px;height:34px}}
+.play{{display:flex;gap:10px;align-items:center;margin-top:10px}}
+audio{{flex:1;height:34px}}
+#rate{{background:#2a2c35;color:#e7e7ea;border:1px solid #3a3d48;border-radius:6px;padding:5px 6px;font:inherit}}
 main{{max-width:900px;margin:0 auto;padding:18px 22px 80px}}
 .row{{display:flex;gap:12px;padding:3px 8px;border-radius:6px;align-items:baseline}}
 .row.say{{cursor:pointer}} .row.say:hover{{background:#23252d}}
@@ -130,7 +134,20 @@ h2{{font-size:15px;color:#c3c7d0;margin-top:30px;border-top:1px solid #30323b;pa
 </header>
 <main>{rows}{credits}</main>
 <script>
-var player=document.getElementById('player');
+var player=document.getElementById('player'), rate=document.getElementById('rate');
+function setRate(r){{if(!player)return;player.defaultPlaybackRate=r;player.playbackRate=r;rate.value=String(r);try{{localStorage.setItem('boothRate',r);}}catch(e){{}}}}
+if(player){{
+  var saved=1;try{{saved=parseFloat(localStorage.getItem('boothRate'))||1;}}catch(e){{}}
+  player.preservesPitch=true;
+  player.addEventListener('ratechange',function(){{rate.value=String(player.playbackRate);}});
+  rate.addEventListener('change',function(){{setRate(parseFloat(rate.value));}});
+  setRate([1,1.25,1.5,1.75,2].indexOf(saved)>=0?saved:1);
+  document.addEventListener('keydown',function(e){{
+    if(e.metaKey||e.ctrlKey||e.altKey||(e.key!=='['&&e.key!==']'))return;
+    var rs=[1,1.25,1.5,1.75,2],i=rs.indexOf(player.playbackRate);if(i<0)i=0;
+    setRate(rs[Math.max(0,Math.min(rs.length-1,i+(e.key===']'?1:-1)))]);e.preventDefault();
+  }});
+}}
 document.querySelectorAll('.row.say[data-t]').forEach(function(r){{
   r.addEventListener('click',function(){{if(player){{player.currentTime=parseFloat(r.dataset.t);player.play();}}}});
 }});

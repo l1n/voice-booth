@@ -66,7 +66,11 @@ struct SavedAlign: Codable {
 final class LiveAligner {
     let words: [String]
     let wordItem: [Int]
-    let wordItemCount: [Int: Int]
+    /// A word its own line says more than once ("a long day.. a long, long day"): hearing
+    /// it again is no sign of a re-read, since the first time may have been placed on the other one.
+    let repeatsInLine: [Bool]
+    /// Per line, how many of its words it says only once.
+    let uniqueInLine: [Int: Int]
     /// Reading position: script index just after the last word placed.
     var pos = 0
     let lookBehind = 60, lookAhead = 60
@@ -88,9 +92,12 @@ final class LiveAligner {
             if let a = it.w0, let b = it.w1, a < b, b <= wi.count { for j in a..<b { wi[j] = it.id } }
         }
         wordItem = wi
-        var counts: [Int: Int] = [:]
-        for id in wi where id >= 0 { counts[id, default: 0] += 1 }
-        wordItemCount = counts
+        var perLine: [Int: [String: Int]] = [:]
+        for (j, id) in wi.enumerated() where id >= 0 { perLine[id, default: [:]][doc.words[j], default: 0] += 1 }
+        repeatsInLine = wi.enumerated().map { j, id in id >= 0 && (perLine[id]?[doc.words[j]] ?? 0) > 1 }
+        var unique: [Int: Int] = [:]
+        for (j, id) in wi.enumerated() where id >= 0 && !repeatsInLine[j] { unique[id, default: 0] += 1 }
+        uniqueInLine = unique
         obs = [Double?](repeating: nil, count: doc.words.count)
     }
 
@@ -176,13 +183,13 @@ final class LiveAligner {
                 // words heard again since this take began mean the line is being read again --
                 // at least two of them (one stray word, e.g. a sigh heard as "oh", isn't a retake),
                 // and the new reading has to start after the old one ended
-                let lineWords = hits.isEmpty ? 0 : (wordItemCount[it] ?? 0)
-                let again = fresh.filter { $0.kind == 2 && $0.prev >= last.t0 - 0.3 }.count
+                let lineWords = hits.isEmpty ? 0 : (uniqueInLine[it] ?? 0)
+                let again = fresh.filter { $0.kind == 2 && $0.prev >= last.t0 - 0.3 && !repeatsInLine[$0.j] }.count
                 // The old take may run past f0 only on a guess from an earlier window (the restart's
                 // first word placed later in the line); words re-confirmed where they were heard before
                 // mean the old reading really does go on there (a phrase the line repeats).
                 let confirmedAfter = hits.contains { $0.kind == 1 && abs($0.t0 - $0.prev) < 0.3 && $0.t0 >= f0 && $0.t0 < last.t1 }
-                let reread = again >= min(2, max(1, lineWords)) && (f0 >= last.t1 - 0.3 || !confirmedAfter)
+                let reread = lineWords > 0 && again >= min(2, lineWords) && (f0 >= last.t1 - 0.3 || !confirmedAfter)
                 let marked = f0 - last.t1 > 0.3 && markers.contains { $0.explicit && $0.t > last.t1 - 0.2 && $0.t < f0 }
                 split = reread || marked
             }

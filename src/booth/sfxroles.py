@@ -19,7 +19,13 @@ standalone app.) A rule's `match` is a regex searched in the lower-cased cue; ea
 number or "tempo" (from words like slow / faster / fast in the cue), and a layer with
 `unless` is left out when that regex also matches. Local rules are tried before the
 built-in ones and the first rule that matches wins. `stop` adds stop markers: a looping
-bed runs until the next cue or a stop marker.
+bed runs until the next cue or a stop marker. A role with `"overlay": true` is an incidental
+sound (a phone buzzing, a zipper) that plays over a running bed instead of ending it.
+
+Scripts mark sounds in one of two ways. With `SFX:` markers ("[sighs, SFX: door opens]"), only
+what follows a marker is a sound. Without them, a bracket chunk is a sound when it says "sfx"
+("[slides closer, rain sfx]") or names one (`IMPLIED`, plus a local `"implied"` regex), and
+"sfx ends" / "sfx pause" is a stop marker.
 """
 import json, os, re
 
@@ -36,10 +42,21 @@ BUILTIN_ROLES = {
     "rain":       dict(q=["rain window", "rain indoors", "rain"], kind="loop", dur=(8, 180), gain=-18),
     "fireplace":  dict(q=["fireplace crackle", "fire crackling", "campfire"], kind="loop", dur=(8, 180), gain=-18),
     "cafe":       dict(q=["cafe ambience", "coffee shop", "restaurant ambience"], kind="loop", dur=(8, 180), gain=-20),
+    # incidental sounds: they play over whatever bed is running
+    "phone":      dict(q=["phone vibrating", "phone vibrate", "phone ringing"], kind="oneshot", dur=(2, 40), maxlen=12.0, gain=-12, overlay=True),
+    "zipper":     dict(q=["zipper", "unzip", "zip"], kind="oneshot", dur=(0.5, 10), maxlen=3.0, gain=-10, overlay=True),
+    "pour":       dict(q=["pouring coffee", "pouring water glass", "pour liquid"], kind="oneshot", dur=(1.5, 20), maxlen=5.0, gain=-12, overlay=True),
+    "knock":      dict(q=["door knock", "knocking door", "knock"], kind="oneshot", dur=(0.5, 10), maxlen=4.0, gain=-8, overlay=True),
+    "clothes":    dict(q=["clothes rustle", "clothing foley", "fabric movement"], kind="oneshot", dur=(1, 30), maxlen=3.0, gain=-11, overlay=True),
 }
 
 BUILTIN_RULES = [
+    {"match": r"knock", "layers": [{"role": "knock"}]},
     {"match": r"door|footstep", "layers": [{"role": "door_steps"}]},
+    {"match": r"\bring(s|ing)\b|buzz|vibrat", "layers": [{"role": "phone"}]},
+    {"match": r"\b(un)?zip", "layers": [{"role": "zipper"}]},
+    {"match": r"\bpour", "layers": [{"role": "pour"}]},
+    {"match": r"shuffl", "layers": [{"role": "clothes"}]},
     {"match": r"undress|clothes|clothing", "layers": [{"role": "undress"}]},
     {"match": r"\brain(ing|fall)?\b", "layers": [{"role": "rain"}]},
     {"match": r"fireplace|campfire|crackl", "layers": [{"role": "fireplace"}]},
@@ -49,7 +66,12 @@ BUILTIN_RULES = [
     {"match": r"adjust", "layers": [{"role": "bed_move"}]},
 ]
 
-BUILTIN_STOP = r"catching breath|stops moving"
+BUILTIN_STOP = (r"catching breath|stops moving"
+                r"|\bsfx\b[^;,]*\b(end|ends|ended|stop|stops|stopped|pause|pauses|paused)\b")
+
+# Bracket chunks that name a sound, for scripts that don't mark sounds with "SFX:"
+BUILTIN_IMPLIED = (r"\bring(s|ing)\b|buzz|vibrat|\b(un)?zip|\bpour|knock|\bdoor|footstep|"
+                   r"\brain(ing|fall)?\b|fireplace|crackl|rustl|shuffl")
 
 
 def _local():
@@ -67,6 +89,7 @@ _L = _local()
 ROLES = {**BUILTIN_ROLES, **_L.get("roles", {})}
 RULES = list(_L.get("rules", [])) + BUILTIN_RULES
 STOP_RE = re.compile("|".join(s for s in (BUILTIN_STOP, _L.get("stop")) if s), re.I)
+IMPLIED_RE = re.compile("|".join(s for s in (BUILTIN_IMPLIED, _L.get("implied")) if s), re.I)
 for _r in RULES:
     for _l in _r["layers"]:
         if _l["role"] not in ROLES:
@@ -76,17 +99,22 @@ for _r in RULES:
 def speed(t):
     if "speeding" in t:
         return 1.1
-    if "faster" in t:
+    if re.search(r"faster|quicker", t):
         return 1.25
-    if re.search(r"\bfast\b", t):
+    if re.search(r"\b(fast|quick|quickly)\b", t):
         return 1.4
     if re.search(r"slow|tentative", t):
         return 0.85
     return 1.0
 
 
-def roles_for(text):
-    """-> [(role, rate)] for one cue string ([] if it isn't something we source)."""
+def is_overlay(role):
+    return bool(ROLES[role].get("overlay"))
+
+
+def roles_for(text, context=""):
+    """-> [(role, rate)] for one cue string ([] if it isn't something we source). Tempo words
+    may sit elsewhere in the same bracket ("starts slowly; rain sfx"): `context` is that bracket."""
     t = text.lower()
     for rule in RULES:
         if re.search(rule["match"], t):
@@ -95,6 +123,8 @@ def roles_for(text):
                 if l.get("unless") and re.search(l["unless"], t):
                     continue
                 rate = l.get("rate", 1.0)
-                out.append((l["role"], speed(t) if rate == "tempo" else float(rate)))
+                if rate == "tempo":
+                    rate = speed(t) if speed(t) != 1.0 else speed(context.lower())
+                out.append((l["role"], float(rate)))
             return out
     return []

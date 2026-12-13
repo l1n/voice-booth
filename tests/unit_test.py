@@ -2,6 +2,7 @@
 import os, sys
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
+os.environ["BOOTH_SFXROLES"] = "/nonexistent/sfxroles.json"     # built-in sound roles only
 from booth.process import extend_unheard_starts
 
 SR = 48000
@@ -55,6 +56,60 @@ checks.update({
     "an angle in sfx.json overrides": sfx_angle({"role": "sheets", "angle": 70, "use": 3}) == 70,
     "left of centre is louder (and earlier) on the left": lvl(st[:, 0]) - lvl(st[:, 1]) > 3 and 0 < lag <= 40,
     "centre stays the plain mono signal": np.array_equal(spatialize(tone, 0)[:, 0], tone),
+})
+# script cue formats: marked ("SFX: ...") and plain stage directions
+from booth import script
+from booth.process import plan_sfx
+from booth.render import sfx_preview
+
+
+def plan_of(text):
+    items = script.parse(text)
+    words = script.script_words(items)
+    wt = [[1.0 + 0.4 * j, 1.3 + 0.4 * j] for j in range(len(words))]
+    return items, plan_sfx(items, words, wt, 1.0 + 0.4 * len(words))
+
+
+plain = """Hi there, how are you doing today?
+
+[Speaker pours a glass of water]
+
+<...>
+
+[She sits down, rain sfx]
+
+You okay? You seem a little bit quiet tonight.
+
+[Listener's phone starts buzzing]
+
+Ignore it, it can wait until the morning.
+
+[Rain sfx pause]
+
+Okay. Good night then, sleep well.
+
+[Moving slowly; rubbing sfx]
+
+Mm. That's nice."""
+items, plan = plan_of(plain)
+by = {it["raw"]: it for it in items}
+roles = [(pl["role"], pl.get("until")) for pl in plan]
+rain = next(pl for pl in plan if pl["role"] == "rain")
+phone = next(pl for pl in plan if pl["role"] == "phone")
+stop_at = next(pl["at"] for pl in plan if pl["role"] == "rub")
+marked_items, marked_plan = plan_of("Hello there.\n\n[sighs, SFX: door opens]\n\n[her phone is buzzing]\n\nBye now.")
+checks.update({
+    "<...> is a listener gap": by["<...>"]["kind"] == "gap",
+    "a bracket that says 'sfx' is a cue": by["[She sits down, rain sfx]"]["cues"] == ["rain sfx"]
+        and by["[She sits down, rain sfx]"]["scene"] == "She sits down",
+    "a plain bracket naming a sound is a cue": [r for r, _ in roles[:3]] == ["pour", "rain", "phone"],
+    # the pause sits a 6-word line (2.4 s) before the next cue: the bed ends there, not at the cue
+    "'sfx pause' stops the bed": rain["until"] is not None and rain["until"] <= stop_at - 2.0,
+    "an incidental sound plays over a bed instead of ending it": rain["until"] > phone["at"] + 1,
+    "tempo comes from the whole bracket": next(pl for pl in plan if pl["role"] == "rub")["rate"] == 0.85,
+    "with SFX: markers, only marked sounds count": [pl["role"] for pl in marked_plan] == ["door_steps"]
+        and next(it for it in marked_items if "phone" in it["raw"])["cues"] == [],
+    "no sounds: the preview is skipped, not a crash": sfx_preview("/nonexistent", []) is None,
 })
 for k, ok in checks.items():
     print(("  ok   " if ok else "  FAIL ") + k)

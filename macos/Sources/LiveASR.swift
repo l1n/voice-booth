@@ -8,6 +8,9 @@ final class WhisperServer {
     let model: String
     private(set) var port: Int = 0
     private var proc: Process?
+    private var startedAt = Date.distantPast
+    /// Times the server died mid-session and was brought back.
+    private(set) var restarts = 0
 
     init(model: String = "base.en", paths: BoothPaths = .current) { self.paths = paths; self.model = model }
 
@@ -34,6 +37,7 @@ final class WhisperServer {
         p.environment = ProcessInfo.processInfo.environment.merging(paths.env) { $1 }
         try p.run()
         proc = p
+        startedAt = Date()
     }
 
     func stop() { proc?.terminate(); proc = nil }
@@ -42,6 +46,12 @@ final class WhisperServer {
 
     /// Transcribe a WAV; word times come back offset by `offset` (the window's session time).
     func transcribe(wav: Data, offset: Double = 0) async -> Result? {
+        if proc != nil && !isRunning {
+            // it died (whisper.cpp aborts on the odd input): bring it back rather than leave live
+            // follow frozen for the rest of the session; this window is lost while the model loads
+            if Date().timeIntervalSince(startedAt) > 2 { restarts += 1; try? start() }
+            return nil
+        }
         guard isRunning, port > 0 else { return nil }
         let boundary = UUID().uuidString
         var body = Data()

@@ -1,9 +1,11 @@
 """Parse a scriptbin-style script.md into a structured shot list (JSON).
 
 Block conventions (from the script's own legend):
-  [...]  = listener line (a silent gap where the listener would respond)
+  [...]  = listener line (a silent gap where the listener would respond); some scripts write <...>
   [...]  = SFX, non-verbal vocals, or scene description
   (...)  = tone indicator (attached to the line it modifies)
+Sounds are either marked ("[sighs, SFX: door opens]") or, in scripts with no SFX: markers,
+named in the stage direction ("[phone starts buzzing]", "[slides closer, rain sfx]"); see sfxroles.py.
 
 Output: a list of items, each one of:
   {kind: "say",    id, idx, text, tones:[...], raw}      # performer speaks `text`
@@ -13,6 +15,8 @@ Output: a list of items, each one of:
 Items keep source order so the booth can walk the script top to bottom.
 """
 import sys, json, re
+
+from .sfxroles import IMPLIED_RE
 
 ELLIPSIS = "…"
 
@@ -29,9 +33,13 @@ NONVERBAL = re.compile(r"\b(chuckles?|giggles?|laughs?|moans?|moaning|groans?|gr
                        r"sighs?|sighing|gasps?|gasping|pants?|panting|breathing|breath|smooch(es)?|"
                        r"snickers?|squeals?|whimpers?|whines?|kiss(es|ing)?)\b", re.I)
 
-def split_bracket(inner):
+SFX_WORD = re.compile(r"\bsfx\b", re.I)
+
+def split_bracket(inner, implied=False):
     """A bracket block can bundle several things, e.g.
        'chuckles, SFX: door opens' or 'sighs, SFX: rain on the window, wind picks up'.
+       A chunk that says "sfx" ('slides closer, rain sfx') is a cue too, and with `implied`
+       (a script that never writes "SFX:") so is one that names a sound ('phone buzzing').
        Return (sfx_cues, nonverbals, scene_text)."""
     sfx, nonverbals, scene = [], [], []
     # segments split on ; and , but keep 'SFX:' spans together as one cue each
@@ -42,7 +50,10 @@ def split_bracket(inner):
         seg = seg.strip(" .")
         if not seg:
             continue
-        (nonverbals if NONVERBAL.search(seg) else scene).append(seg)
+        if SFX_WORD.search(seg) or (implied and IMPLIED_RE.search(seg)):
+            sfx.append(seg)
+        else:
+            (nonverbals if NONVERBAL.search(seg) else scene).append(seg)
     for tail in parts[1:]:
         # the sfx cue is everything up to the next ';' ... but a following ',' often
         # continues the same sfx description, so split only on ';'
@@ -71,15 +82,20 @@ def parse(text):
     # also drop the LS:/BS: glossary lines and a leading sample-quote block if present
     body = [b for b in body if not re.match(r"^(LS|BS)\s*:", b)]
 
+    implied = not re.search(r"\bSFX\s*:", text, re.I)
     idx = 0
     for b in body:
+        if re.fullmatch(r"<[^<>]*>", b):            # <...>: a listener line, however it's written
+            items.append({"kind": "gap", "idx": idx, "raw": b})
+            idx += 1
+            continue
         m = re.fullmatch(r"\[(.*)\]", b, re.S)
         if m:
             inner = m.group(1).strip()
             if is_gap(inner):
                 items.append({"kind": "gap", "idx": idx, "raw": b})
             else:
-                sfx, nonverbals, scene = split_bracket(inner)
+                sfx, nonverbals, scene = split_bracket(inner, implied)
                 items.append({"kind": "sfx", "idx": idx, "cues": sfx,
                               "nonverbals": nonverbals, "scene": "; ".join(scene),
                               "raw": b})
@@ -97,7 +113,7 @@ def parse(text):
                 if is_gap(inner):
                     inline.append({"at_word": len(spoken_words), "gap": True})
                     continue
-                sfx, nonverbals, scene = split_bracket(inner)
+                sfx, nonverbals, scene = split_bracket(inner, implied)
                 inline.append({"at_word": len(spoken_words), "cues": sfx,
                                "nonverbals": nonverbals, "scene": "; ".join(scene)})
             else:
