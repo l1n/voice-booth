@@ -15,6 +15,11 @@ struct PublishDraft: Decodable, Equatable {
     var rendered: Rendered
     var reddit_urls: [String]
     var logged_in_as: String?
+    var script_offer: String?
+    var offer_search: String?
+    var problems: [Problem]?
+    /// What a subreddit's rules (publish.local.json) say about the post; blocking ones stop it.
+    struct Problem: Decodable, Equatable, Hashable { var sub: String; var blocking: Bool; var message: String }
 }
 
 extension AppModel {
@@ -37,7 +42,8 @@ extension AppModel {
     }
 
     /// The sheet's edits go into <project>/publish.json, which `booth publish` reads.
-    func savePublish(title: String, description: String, redditTitle: String, body: String, subreddits: [String]) {
+    func savePublish(title: String, description: String, redditTitle: String, body: String, subreddits: [String],
+                     scriptOffer: String) {
         guard let dir = projectDir else { return }
         let u = dir.appendingPathComponent("publish.json")
         var d = (try? Data(contentsOf: u)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
@@ -46,6 +52,8 @@ extension AppModel {
         d["reddit_title"] = redditTitle
         d["body"] = body
         d["subreddits"] = subreddits
+        let offer = scriptOffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        d["script_offer"] = offer.isEmpty ? nil : offer
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: u, options: .atomic)
         }
@@ -144,7 +152,20 @@ extension AppModel {
 
     /// Reddit's submit page, title and link filled in; the body goes on the clipboard.
     func openReddit() {
-        guard let d = publishDraft, !d.reddit_urls.isEmpty else { return }
+        guard let d = publishDraft else { return }
+        let problems = d.problems ?? []
+        if d.reddit_urls.isEmpty {
+            if let p = problems.first(where: { $0.blocking }) { alert = p.message }
+            return
+        }
+        if !problems.isEmpty {
+            let a = NSAlert()
+            a.messageText = problems.contains(where: { $0.blocking }) ? "Some subreddits won't take this post" : "Post anyway?"
+            a.informativeText = problems.map { ($0.blocking ? "Skipping: " : "") + $0.message }.joined(separator: "\n\n")
+            a.addButton(withTitle: "Open Reddit")
+            a.addButton(withTitle: "Cancel")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+        }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(d.rendered.body, forType: .string)
         for s in d.reddit_urls { if let u = URL(string: s) { NSWorkspace.shared.open(u) } }
@@ -160,6 +181,7 @@ struct PublishSheet: View {
     @State private var redditTitle = ""
     @State private var postBody = ""
     @State private var subs = ""
+    @State private var offer = ""
 
     private var subList: [String] {
         subs.split(whereSeparator: { $0 == "," || $0 == " " }).map { String($0).replacingOccurrences(of: "r/", with: "") }.filter { !$0.isEmpty }
@@ -214,10 +236,24 @@ struct PublishSheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Reddit").font(.headline)
                     labeled("Subreddits") { TextField("e.g. SomeSub, AnotherSub", text: $subs) }
+                    labeled("Script offer on Reddit", note: "the post links it instead of the script") {
+                        HStack {
+                            TextField("https://www.reddit.com/r/…/comments/…", text: $offer)
+                            Button("Find on Reddit") {
+                                if let s = d?.offer_search, let u = URL(string: s) { NSWorkspace.shared.open(u) }
+                            }
+                            .help("Opens Reddit's search for the writer's posts named like the script; copy the offer's link here")
+                        }
+                    }
                     labeled("Title", count: redditTitle.count, max: 300) {
                         TextField("Title", text: $redditTitle, axis: .vertical).lineLimit(4...6)
                     }
                     labeled("Body", note: postBody.contains("{soundgasm}") ? "{soundgasm} becomes your upload's link" : nil) { editor($postBody, height: 110) }
+                    ForEach(d?.problems ?? [], id: \.self) { p in
+                        Label(p.message, systemImage: p.blocking ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(p.blocking ? Color.red : Color.orange)
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
                     HStack(alignment: .top) {
                         Text("Reddit fills in the title and the Soundgasm link. Booth copies the body for you to paste; pick flair, then Post.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -256,9 +292,9 @@ struct PublishSheet: View {
                 do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { break }
             }
         }
-        .onChange(of: m.publishDraft?.soundgasm_url) { _, _ in
-            // the upload just finished: the body now carries the link
-            if let b = m.publishDraft?.rendered.body { postBody = b }
+        .onChange(of: m.publishDraft?.rendered) { _, r in
+            // after a save or an upload: the body carries the links, the title the subreddits' fixes
+            if let r { postBody = r.body; redditTitle = r.reddit_title }
         }
     }
 
@@ -269,10 +305,12 @@ struct PublishSheet: View {
         redditTitle = d.rendered.reddit_title
         postBody = d.rendered.body
         subs = d.subreddits.joined(separator: ", ")
+        offer = d.script_offer ?? ""
     }
 
     private func save() {
-        m.savePublish(title: title, description: desc, redditTitle: redditTitle, body: postBody, subreddits: subList)
+        m.savePublish(title: title, description: desc, redditTitle: redditTitle, body: postBody, subreddits: subList,
+                      scriptOffer: offer)
     }
 
     private func labeled<C: View>(_ label: String, count: Int? = nil, max: Int? = nil, note: String? = nil,

@@ -235,7 +235,7 @@ pj = os.path.join(proj2, "publish.json")
 
 def run(**kw):
     a = dict(name="demo2", soundgasm=False, find=False, again=False, yes=True, wait=5, reddit=False,
-             login=False, check=False, json=False, no_open=True)
+             login=False, check=False, json=False, no_open=True, offer=None, find_offer=False)
     a.update(kw)
     out = io.StringIO()
     try:
@@ -283,6 +283,63 @@ d3 = publish.draft(proj3)
 checks["the Soundgasm title drops emoji; the Reddit title keeps them"] = (
     d3["title"] == "[F4F] Big Night [Script Offer] [Cozy]"
     and d3["reddit_title"] == "[F4F] \U0001F346 Big Night \U0001F346 [Script Fill] [Cozy]")
+# a subreddit's rules (publish.local.json): retired tags, stray words, content it no longer takes,
+# banned words, and the script offer it wants linked
+local = json.load(open(os.path.join(LIB, "publish.local.json")))
+local["rules"] = {"subc": {"rename": {"Old Tag": "New Tag"}, "no_words_between_tags": True, "link_offer": True,
+                           "not_allowed": ["forbidden"], "banned_words": ["badword"]}}
+json.dump(local, open(os.path.join(LIB, "publish.local.json"), "w"))
+proj4 = os.path.join(LIB, "projects", "demo4")
+os.makedirs(os.path.join(proj4, "build"))
+open(os.path.join(proj4, "source.html"), "w").write(
+    "<html><head><title>somewriter: [F4F] (Long Version) Garden Party [Script Offer] [Old Tag] so [Cozy] [Picnic] - scriptbin</title></head></html>")
+json.dump({"source": "https://scriptbin.works/s/garden"}, open(os.path.join(proj4, "project.json"), "w"))
+json.dump({"subreddits": ["SubC"], "soundgasm_url": f"{BASE}/u/{USER}/garden"}, open(os.path.join(proj4, "publish.json"), "w"))
+d4 = publish.draft(proj4)
+checks["a subreddit's rules rename retired tags and drop words between tags"] = \
+    d4["reddit_title"] == "[F4F] (Long Version) Garden Party [Script Fill] [New Tag] [Cozy] [Picnic]"
+checks["the Soundgasm title keeps the script's tags as written"] = "[Old Tag] so [Cozy]" in d4["title"]
+probs = publish.reddit_problems(d4)
+checks["a missing script offer link is flagged"] = any("script offer" in x["message"] and not x["blocking"] for x in probs)
+off = "https://www.reddit.com/r/SubC/comments/abc123/f4f_garden_party/"
+d4["script_offer"] = off
+publish.save(proj4, d4)
+d4 = publish.draft(proj4)
+body4 = publish.rendered(d4)["body"]
+checks["the post links the script offer instead of the script"] = off in body4 and "scriptbin.works/s/garden" not in body4 \
+    and not publish.reddit_problems(d4)
+checks["Find on Reddit searches the writer's posts by the script's name"] = \
+    urllib.parse.parse_qs(urllib.parse.urlparse(publish.offer_search_url(d4)).query)["q"] == ["author:somewriter Garden Party"]
+d4["body"] = "{soundgasm}\n\nA badword here, and " + off
+publish.save(proj4, d4)
+checks["banned words are flagged"] = any("badword" in x["message"] for x in publish.reddit_problems(publish.draft(proj4)))
+open(os.path.join(proj4, "source.html"), "w").write(
+    "<html><head><title>somewriter: [F4F] Garden Party [Script Offer] [Forbidden] [Cozy] - scriptbin</title></head></html>")
+d4["reddit_title"] = "[F4F] Garden Party [Script Fill] [Cozy]"      # the tag left off the post
+publish.save(proj4, d4)
+d4 = publish.draft(proj4)
+checks["content a subreddit no longer takes blocks it, even with the tag left off"] = \
+    any(x["blocking"] for x in publish.reddit_problems(d4)) and publish.reddit_submit_urls(d4) == []
+local["rules"]["subd"] = {"split_gender_slash": True, "mandatory": ["Must Tag"], "min_content_tags": 3,
+                          "needs": [{"if": "trigger", "tag": "Paired Tag"}],
+                          "disclaimer": {"if": "grownup", "text": "Adults only."}}
+json.dump(local, open(os.path.join(LIB, "publish.local.json"), "w"))
+proj5 = os.path.join(LIB, "projects", "demo5")
+os.makedirs(os.path.join(proj5, "build"))
+open(os.path.join(proj5, "source.html"), "w").write(
+    "<html><head><title>somewriter: [F4F/TF] Grownup Garden [Script Offer] [Cozy] [Must Tag] [Trigger Thing] - scriptbin</title></head></html>")
+json.dump({"source": "https://scriptbin.works/s/g2"}, open(os.path.join(proj5, "project.json"), "w"))
+json.dump({"subreddits": ["SubD"]}, open(os.path.join(proj5, "publish.json"), "w"))
+d5 = publish.draft(proj5)
+checks["slashed gender tags are split, mandatory tags moved just after [Script Fill]"] = \
+    d5["reddit_title"] == "[F4F] [F4TF] Grownup Garden [Script Fill] [Must Tag] [Cozy] [Trigger Thing]"
+msgs = [x["message"] for x in publish.reddit_problems(d5)]
+checks["content that needs a tag is flagged without it"] = any("[Paired Tag]" in m for m in msgs)
+checks["too few content tags are flagged"] = any("at least 3 content tags; this has 2" in m for m in msgs)
+checks["a disclaimer the subreddit wants is added to the body"] = publish.rendered(d5)["body"].endswith("Adults only.")
+code, out = run(name="demo4", offer="https://example.com/not-reddit")
+checks["--offer takes only a Reddit post's link"] = code == 1 and "isn't a Reddit post" in out
+
 logf = open(os.path.join(proj2, "build", "publish", "publish.log")).read()
 checks["what happened is logged, without the password"] = "took the upload" in logf and PASSWORD not in logf
 

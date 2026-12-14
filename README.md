@@ -122,6 +122,32 @@ Which subreddits a post goes to can follow its title, set in `publish.local.json
 library: `{"subreddits": [{"match": "\\[F4M\\]", "to": ["SomeSub"]}, {"match": ".", "to": ["OtherSub"]}]}`.
 The first rule whose pattern matches the title wins.
 
+Subreddits change their rules, so the same file can hold each one's, under `"rules"`:
+
+```json
+"rules": {"SomeSub": {
+  "rename": {"Old Tag": "New Tag"},
+  "split_gender_slash": true,
+  "no_words_between_tags": true,
+  "mandatory": ["Warning Tag", "Another Warning"],
+  "needs": [{"if": "some act", "tag": "Its Warning Tag"}],
+  "min_content_tags": 5,
+  "disclaimer": {"if": "some tag", "text": "Made by an adult, for adults."},
+  "link_offer": true,
+  "not_allowed": ["some content tag"],
+  "banned_words": ["some word"]
+}}
+```
+
+In the Reddit title, retired tags are renamed, `[F4F/TF]` becomes `[F4F] [F4TF]`, stray words
+between tags are dropped, and mandatory tags move to just after `[Script Fill]`. A disclaimer the
+subreddit wants is added to the body. A missing mandatory tag, too few content tags, banned words
+and a missing script offer link are flagged before Reddit opens. A post with content a subreddit
+no longer takes isn't opened there at all; that's judged by the script's own tags, so leaving a
+tag off the post doesn't count. Many subreddits want a fill to link the writer's script offer on
+Reddit rather than the script: **Find on Reddit** searches the writer's posts for it, and the
+link you paste into **Script offer on Reddit** replaces the script's in the post.
+
 ## Sandboxing
 
 Booth decodes audio it downloads (Freesound clips, releases you make mic profiles from) with ffmpeg and
@@ -167,6 +193,7 @@ clips are used by default, and `build/credits.txt` lists the attributions CC-BY 
 ./booth publish <name>                        # show the post (edit it in <project>/publish.json)
 ./booth publish <name> --soundgasm --reddit   # upload (asks first), then open Reddit
 ./booth publish <name> --find                 # pick up the link once Soundgasm has processed it
+./booth publish <name> --offer <reddit-url>   # link the writer's script offer (--find-offer searches)
 ```
 
 ## Tests

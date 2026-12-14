@@ -270,7 +270,8 @@ def cmd_publish(a):
     d = publish.draft(p) if p else None
     r = publish.rendered(d) if d else None
     if a.json:
-        print(json.dumps(dict(d, rendered=r, reddit_urls=publish.reddit_submit_urls(d),
+        print(json.dumps(dict(d, rendered=r, reddit_urls=publish.reddit_submit_urls(d), problems=publish.reddit_problems(d),
+                              offer_search=publish.offer_search_url(d),
                               logged_in_as=login and login["username"]), ensure_ascii=False))
         return
     if (a.check or a.soundgasm or a.find) and not login:
@@ -291,6 +292,20 @@ def cmd_publish(a):
             print(f"  this title is {len(r['title'])} characters, the description {len(r['description'])}")
         return
     log = _publish_log(p)
+    if a.offer is not None:
+        if a.offer and not publish.OFFER_RE.match(a.offer):
+            raise SystemExit("that isn't a Reddit post's link (https://www.reddit.com/r/SUB/comments/...)")
+        d["script_offer"] = a.offer or None
+        publish.save(p, d)
+        d = publish.draft(p)
+        r = publish.rendered(d)
+        print(f"script offer: {a.offer or 'none'}")
+    if a.find_offer:
+        u = publish.offer_search_url(d)
+        print(u)
+        if not a.no_open:
+            subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", u], check=False)
+        return
     if a.wait is None:
         a.wait = 300 if a.soundgasm else 0
     if a.find:
@@ -351,9 +366,13 @@ def cmd_publish(a):
         print(f"on Soundgasm: {url}")
     if a.reddit:
         d = publish.draft(p)
+        problems = publish.reddit_problems(d)
+        for x in problems:
+            print(("not posting: " if x["blocking"] else "warning: ") + x["message"])
         urls = publish.reddit_submit_urls(d)
         if not urls:
-            raise SystemExit("upload to Soundgasm first: booth publish NAME --soundgasm")
+            raise SystemExit("upload to Soundgasm first: booth publish NAME --soundgasm" if not d.get("soundgasm_url")
+                             else "none of its subreddits takes this post")
         body = publish.rendered(d)["body"]
         print(("The post's body is on the clipboard; paste it into the post." if _clipboard(body)
                else "Paste this as the post's body:\n\n" + body + "\n"))
@@ -496,6 +515,8 @@ def main(argv=None):
     s.add_argument("--yes", action="store_true", help="don't ask before uploading")
     s.add_argument("--again", action="store_true", help="upload even if this project is already up")
     s.add_argument("--find", action="store_true", help="look for this title on your Soundgasm profile and note its link")
+    s.add_argument("--offer", metavar="URL", help="the writer's script offer on Reddit; the post links it instead of the script")
+    s.add_argument("--find-offer", action="store_true", help="open Reddit's search for the writer's script offer")
     s.add_argument("--wait", type=float, default=None,
                    help="seconds to wait for Soundgasm to process an upload (default 300 after an upload, 0 for --find)")
     s.add_argument("--no-open", action="store_true", help="print Reddit's URL instead of opening it")

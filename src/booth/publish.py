@@ -77,18 +77,122 @@ def fit_title(title, limit):
     return title
 
 
-def subreddits_for(title):
+def _local():
     p = os.path.join(HOME, "publish.local.json")
     if not os.path.exists(p):
-        return []
+        return {}
     try:
-        rules = json.load(open(p)).get("subreddits", [])
+        return json.load(open(p))
     except ValueError as e:
         raise SystemExit(f"{p}: {e}")
-    for r in rules:
+
+
+def subreddits_for(title):
+    for r in _local().get("subreddits", []):
         if re.search(r.get("match", "."), title, re.I):
             return list(r.get("to", []))
     return []
+
+
+def sub_rules(subs):
+    """publish.local.json's "rules" for these subreddits, as (name, rules). A subreddit's rules
+    can hold:
+      "rename" {old tag: new tag}      retired tags
+      "split_gender_slash"            [F4F/TF] -> [F4F] [F4TF]
+      "no_words_between_tags"
+      "mandatory" [tag patterns]      moved to just after [Script Fill] (or the name)
+      "needs" [{"if", "tag", "match"?, "note"?}]   content (tags matching "if") that needs a tag
+      "min_content_tags" n
+      "disclaimer" {"if", "text"}     added to the body when the titles match "if"
+      "not_allowed" [tag patterns]    content the subreddit no longer takes at all
+      "banned_words" [patterns]
+      "link_offer"                    fills must link the writer's script offer on Reddit"""
+    rules = {k.lower(): v for k, v in _local().get("rules", {}).items()}
+    return [(s, rules[s.lower()]) for s in subs if s.lower() in rules]
+
+
+FILL_RE = r"\[\s*(?:self[ -])?script\s+(?:fill|offer)\s*\]"
+
+
+def _split_title(title):
+    """'[X4X] Name [a] [b]' -> ('[X4X] Name ', '[a] [b]'): the gender tags and name, then the tags."""
+    return re.match(r"^((?:\s*\[[^\]]*\])*[^\[]*)(.*)$", title, re.S).groups()
+
+
+def _is(tag, pats):
+    return any(re.fullmatch(r"\[\s*(?:" + p + r")\s*\]", tag, re.I) for p in pats)
+
+
+def apply_rules(title, subs):
+    """Fix what the subreddits' rules can: retired tags renamed, gender tags split, stray words
+    between tags dropped, mandatory tags moved up front."""
+    for _, r in sub_rules(subs):
+        for old, new in r.get("rename", {}).items():
+            title = re.sub(r"\[\s*" + re.escape(old) + r"\s*\]", f"[{new}]", title, flags=re.I)
+        if r.get("split_gender_slash"):
+            def split(m):
+                first, rest = m.group(1), m.group(2).strip("/").split("/")
+                speaker = first.split("4")[0]
+                return " ".join(f"[{x}]" for x in [first] + [x if "4" in x else f"{speaker}4{x}" for x in rest])
+            title = re.sub(r"\[\s*([A-Za-z]+4[A-Za-z]+)((?:/[A-Za-z0-9]+)+)\s*\]", split, title)
+        if r.get("no_words_between_tags"):
+            head, tags = _split_title(title)
+            title = head + re.sub(r"\]\s+[^\[\]]*?[^\s\[\]][^\[\]]*?\s+\[", "] [", tags)
+        if r.get("mandatory"):
+            head, tags = _split_title(title)
+            items = re.findall(r"\[[^\]]*\]", tags)
+            if items and not re.sub(r"\[[^\]]*\]|\s", "", tags):        # only tags after the name
+                fill = [t for t in items if re.fullmatch(FILL_RE, t, re.I)]
+                mand = [t for t in items if t not in fill and _is(t, r["mandatory"])]
+                rest = [t for t in items if t not in fill and t not in mand]
+                title = head.rstrip() + " " + " ".join(fill + mand + rest)
+    return title
+
+
+def apply_body_rules(body, d):
+    """Disclaimers the subreddits want in the body (e.g. "made by an adult, for adults")."""
+    titles = " ".join((d.get("script_title") or "", d["title"], d["reddit_title"]))
+    for _, r in sub_rules(d["subreddits"]):
+        dis = r.get("disclaimer")
+        if dis and re.search(dis["if"], titles, re.I) and dis["text"].lower() not in body.lower() \
+                and not re.search(r"\b18\s*\+", body):
+            body = body.rstrip() + "\n\n" + dis["text"]
+    return body
+
+
+def reddit_problems(d):
+    """What the subreddits' rules say about this post, as {"sub", "blocking", "message"}. Content a
+    subreddit no longer takes is judged by the script's own tags, so leaving a tag off the post
+    doesn't hide it."""
+    r = rendered(d)
+    out = []
+    for sub, rule in sub_rules(d["subreddits"]):
+        tags = " ".join((d.get("script_title") or "", d["title"], r["reddit_title"]))
+        for pat in rule.get("not_allowed", []):
+            m = re.search(r"\[\s*(?:" + pat + r")\s*\]", tags, re.I)
+            if m:
+                out.append({"sub": sub, "blocking": True, "message":
+                            f"r/{sub} no longer takes this content ({m.group(0)}); leaving the tag off doesn't change that"})
+        for pat in rule.get("banned_words", []):
+            m = re.search(r"\b(?:" + pat + r")\b", r["reddit_title"] + "\n" + r["body"], re.I)
+            if m:
+                out.append({"sub": sub, "blocking": False, "message": f"r/{sub} bans the word “{m.group(0)}”"})
+        tag_text = " ".join(re.findall(r"\[([^\]]*)\]", tags))
+        for n in rule.get("needs", []):
+            want = n.get("match") or re.escape(n["tag"])
+            if re.search(n["if"], tag_text, re.I) and not re.search(r"\[\s*(?:" + want + r")\s*\]", r["reddit_title"], re.I):
+                out.append({"sub": sub, "blocking": False, "message":
+                            f"r/{sub} wants the mandatory [{n['tag']}] tag here" + (f" ({n['note']})" if n.get("note") else "")})
+        if rule.get("min_content_tags"):
+            items = re.findall(r"\[[^\]]*\]", _split_title(r["reddit_title"])[1])
+            n = sum(1 for t in items if not re.fullmatch(FILL_RE, t, re.I) and not _is(t, rule.get("mandatory", [])))
+            if n < rule["min_content_tags"]:
+                out.append({"sub": sub, "blocking": False, "message":
+                            f"r/{sub} wants at least {rule['min_content_tags']} content tags; this has {n}"})
+        if rule.get("link_offer") and not re.search(r"reddit\.com/r/\w+/comments/", r["body"]):
+            out.append({"sub": sub, "blocking": False, "message":
+                        f"r/{sub} wants fills to link the writer's script offer on Reddit: set Script offer on Reddit (Find on Reddit looks for it)"})
+    return out
 
 
 def _saved(project):
@@ -98,7 +202,7 @@ def _saved(project):
 
 def save(project, d):
     keep = {k: d[k] for k in ("title", "description", "reddit_title", "body", "subreddits",
-                              "soundgasm_url", "uploaded", "file") if d.get(k) not in (None, "")}
+                              "soundgasm_url", "uploaded", "file", "script_offer") if d.get(k) not in (None, "")}
     json.dump(keep, open(os.path.join(project, "publish.json"), "w"), indent=1, ensure_ascii=False)
 
 
@@ -112,9 +216,12 @@ def draft(project):
     d = {"title": fit_title(soundgasm_text(base), SOUNDGASM_TITLE_MAX),
          "description": s.get("description") or DESCRIPTION,
          "body": s.get("body") or BODY,
-         "soundgasm_url": s.get("soundgasm_url"), "uploaded": s.get("uploaded"), "file": s.get("file")}
-    d["reddit_title"] = s.get("reddit_title") or with_fill_tag(full if not s.get("title") else base)
+         "soundgasm_url": s.get("soundgasm_url"), "uploaded": s.get("uploaded"), "file": s.get("file"),
+         "script_offer": s.get("script_offer")}
     d["subreddits"] = s.get("subreddits") or subreddits_for(d["title"])
+    d["reddit_title"] = apply_rules(s.get("reddit_title") or with_fill_tag(full if not s.get("title") else base),
+                                    d["subreddits"])
+    d["script_title"] = full
     d["vars"] = {"title": d["title"], "writer": si["writer"] or "", "script_url": si["url"] or "",
                  "summary": script_summary(project), "soundgasm": d["soundgasm_url"] or "{soundgasm}"}
     return d
@@ -134,10 +241,28 @@ def credit_lines(text, writer):
 
 def rendered(d):
     v = d["vars"]
+    body = fill(credit_lines(d["body"], v["writer"]), v)
+    if d.get("script_offer") and v["script_url"] and d["script_offer"] not in body:
+        body = body.replace(v["script_url"], d["script_offer"])     # Reddit wants the offer, not the script
+    body = apply_body_rules(body, d)
     return {"title": d["title"],
             "description": soundgasm_text(fill(credit_lines(d["description"], v["writer"]), v)),
             "reddit_title": d["reddit_title"],
-            "body": fill(credit_lines(d["body"], v["writer"]), v)}
+            "body": body}
+
+
+def offer_search_url(d):
+    """Reddit's search for the writer's posts named like the script, to find the script offer
+    (Booth can't search Reddit itself; this opens in your browser)."""
+    head = re.match(r"^(?:\s*\[[^\]]*\])*([^\[]*)", d.get("script_title") or d["title"]).group(1)
+    name = re.sub(r"\([^)]*\)", " ", head)
+    name = " ".join(soundgasm_text(name).split())
+    writer = d["vars"]["writer"]
+    q = (f"author:{writer} " if writer else "") + name
+    return "https://www.reddit.com/search/?" + urllib.parse.urlencode({"q": q, "type": "posts"})
+
+
+OFFER_RE = re.compile(r"^https://(?:www\.|old\.|new\.)?reddit\.com/r/\w+/comments/\w+")
 
 
 def reddit_submit_urls(d):
@@ -146,7 +271,11 @@ def reddit_submit_urls(d):
     if not d.get("soundgasm_url"):
         return []
     q = urllib.parse.urlencode({"url": d["soundgasm_url"], "title": d["reddit_title"]})
+    blocked = {p["sub"].lower() for p in reddit_problems(d) if p["blocking"]}
     subs = [s.strip().removeprefix("r/").strip("/") for s in d["subreddits"] if s.strip()]
+    if blocked and all(s.lower() in blocked for s in subs):
+        return []
+    subs = [s for s in subs if s.lower() not in blocked]
     return [f"https://www.reddit.com/r/{s}/submit?{q}" for s in subs] or [f"https://www.reddit.com/submit?{q}"]
 
 
