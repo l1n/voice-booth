@@ -94,14 +94,32 @@ extension AppModel {
         }
     }
 
+    /// Uploaded, and Soundgasm is still processing it (it takes a few minutes to show up).
+    var soundgasmPending: Bool { publishDraft.map { $0.uploaded != nil && $0.soundgasm_url == nil } ?? false }
+
+    /// Look for this release on your Soundgasm profile and note its link (`booth publish NAME --find`).
+    func findOnSoundgasm(quiet: Bool) async {
+        guard let name = project, publishDraft?.logged_in_as != nil, !findingOnSoundgasm else { return }
+        findingOnSoundgasm = true
+        defer { findingOnSoundgasm = false }
+        let (code, _, err) = await runBooth(["publish", name, "--find"], capture: true)
+        await loadPublishDraft(name)
+        if code == 0, let u = publishDraft?.soundgasm_url {
+            showFlash("On Soundgasm: \(u)")
+        } else if !quiet {
+            alert = err.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
     /// Upload the master; asks first, every time.
     func uploadToSoundgasm() {
         guard let name = project, let d = publishDraft, let who = d.logged_in_as else { return }
-        let again = d.soundgasm_url != nil
+        let again = d.soundgasm_url != nil || d.uploaded != nil
         let a = NSAlert()
         a.messageText = again ? "Upload another copy to Soundgasm?" : "Upload to Soundgasm?"
         a.informativeText = "“\(d.rendered.title)” goes public on \(who)'s Soundgasm profile as soon as it's uploaded."
-            + (again ? "\n\nIt's already there: \(d.soundgasm_url ?? "")" : "")
+            + (d.soundgasm_url.map { "\n\nIt's already there: \($0)" }
+               ?? d.uploaded.map { "\n\nYou uploaded it \($0), and Soundgasm may still be processing that one." } ?? "")
         a.addButton(withTitle: "Upload")
         a.addButton(withTitle: "Cancel")
         guard a.runModal() == .alertFirstButtonReturn else { return }
@@ -112,10 +130,14 @@ extension AppModel {
             job = nil
             phase = .idle
             await loadPublishDraft(name)
-            if code == 0 {
-                showFlash("On Soundgasm: \(publishDraft?.soundgasm_url ?? "")")
+            if code == 0, let u = publishDraft?.soundgasm_url {
+                showFlash("On Soundgasm: \(u)")
+            } else if code == 0 {
+                showFlash("Uploaded. Soundgasm takes a few minutes to process it; Booth keeps checking while Publish is open")
             } else {
-                alert = "The upload didn't go through.\n\(err.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400))"
+                let why = err.trimmingCharacters(in: .whitespacesAndNewlines)
+                alert = (soundgasmPending ? "Soundgasm took the file, but something went wrong after:\n" : "The upload didn't go through.\n")
+                    + why.suffix(400) + "\n\n(Details: build/publish/publish.log in the project.)"
             }
         }
     }
@@ -166,11 +188,17 @@ struct PublishSheet: View {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(s, forType: .string)
                             }
+                        } else if let when = d?.uploaded {
+                            if m.findingOnSoundgasm { ProgressView().controlSize(.small) }
+                            Text("Uploaded \(when). Soundgasm takes a few minutes to process it.")
+                                .foregroundStyle(.secondary).lineLimit(2)
+                            Button("Check Now") { Task { await m.findOnSoundgasm(quiet: false) } }
+                                .disabled(m.findingOnSoundgasm)
                         } else {
                             Text(d?.logged_in_as == nil ? "Set your login to upload." : "Not uploaded yet.").foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button(d?.soundgasm_url == nil ? "Upload to Soundgasm…" : "Upload Again…") {
+                        Button(d?.soundgasm_url == nil && d?.uploaded == nil ? "Upload to Soundgasm…" : "Upload Again…") {
                             save()
                             Task {
                                 if let n = m.project { await m.loadPublishDraft(n) }
@@ -220,6 +248,14 @@ struct PublishSheet: View {
         .padding(20)
         .frame(width: 660)
         .onAppear { load() }
+        .task(id: m.publishDraft?.uploaded) {
+            // while Soundgasm processes an upload, look for it every half minute (for up to 20)
+            for _ in 0..<40 where m.soundgasmPending {
+                await m.findOnSoundgasm(quiet: true)
+                if !m.soundgasmPending { break }
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { break }
+            }
+        }
         .onChange(of: m.publishDraft?.soundgasm_url) { _, _ in
             // the upload just finished: the body now carries the link
             if let b = m.publishDraft?.rendered.body { postBody = b }

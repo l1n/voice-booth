@@ -235,6 +235,18 @@ def _clipboard(text):
     return False
 
 
+def _publish_log(p):
+    """What `booth publish` did, kept in <project>/build/publish/publish.log for when an upload goes wrong."""
+    f = os.path.join(p, "build", "publish", "publish.log") if p else None
+
+    def log(msg):
+        if f:
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            with open(f, "a") as fh:
+                fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    return log
+
+
 def cmd_publish(a):
     """Upload the master to Soundgasm and open Reddit's submit page (see publish.py)."""
     from . import progress, publish
@@ -261,7 +273,7 @@ def cmd_publish(a):
         print(json.dumps(dict(d, rendered=r, reddit_urls=publish.reddit_submit_urls(d),
                               logged_in_as=login and login["username"]), ensure_ascii=False))
         return
-    if (a.check or a.soundgasm) and not login:
+    if (a.check or a.soundgasm or a.find) and not login:
         raise SystemExit("no Soundgasm login saved yet: booth publish --login")
     if a.check:
         # log in and read the upload form; nothing is uploaded
@@ -278,24 +290,58 @@ def cmd_publish(a):
         if r:
             print(f"  this title is {len(r['title'])} characters, the description {len(r['description'])}")
         return
+    log = _publish_log(p)
+    if a.wait is None:
+        a.wait = 300 if a.soundgasm else 0
+    if a.find:
+        # look for this title on your profile (Soundgasm takes a few minutes to process an upload)
+        s = publish.Soundgasm(log=log)
+        try:
+            s.login(login["username"], login["password"])
+            url = s.find(r["title"], wait=a.wait)
+        except publish.UploadError as e:
+            log(f"error: {e}")
+            raise SystemExit(str(e))
+        if not url:
+            raise SystemExit("not on your Soundgasm profile yet" + (
+                f" (uploaded {d['uploaded']}; Soundgasm takes a few minutes to process an upload)" if d.get("uploaded") else ""))
+        d.update(soundgasm_url=url, uploaded=d.get("uploaded") or time.strftime("%Y-%m-%d %H:%M:%S"))
+        publish.save(p, d)
+        print(f"on Soundgasm: {url}")
     if a.soundgasm:
-        if d.get("soundgasm_url") and not a.again:
-            raise SystemExit(f"already on Soundgasm: {d['soundgasm_url']}  (--again uploads another copy)")
+        if not a.again and (d.get("soundgasm_url") or d.get("uploaded")):
+            raise SystemExit(f"already on Soundgasm: {d['soundgasm_url']}" if d.get("soundgasm_url") else
+                             f"already uploaded {d['uploaded']}; Soundgasm may still be processing it "
+                             f"(booth publish {a.name} --find looks for it)")
         print(f"Title:\n  {r['title']}\nDescription:\n  " + r["description"].replace("\n", "\n  "))
         if not a.yes and input("Upload to Soundgasm now? It goes public on your profile. [y/N] ").strip().lower() != "y":
             raise SystemExit("not uploaded")
-        progress.plan(["Preparing audio", "Uploading to Soundgasm"])
+        progress.plan(["Preparing audio", "Uploading to Soundgasm", "Waiting for Soundgasm"])
         progress.stage("Preparing audio", "logging in")
-        s = publish.Soundgasm()
+        s = publish.Soundgasm(log=log)
         try:
             page = s.login(login["username"], login["password"])
             plan = publish.upload_plan(page)
+            if not a.again and (there := s.find(r["title"])):
+                raise publish.UploadError(f"Your Soundgasm profile already has a sound with this title: {there}\n"
+                                          f"If it's this one, booth publish {a.name} --find records it; --again uploads another copy.")
+            before = set(s.sounds())
             path = publish.audio_for(p, plan["accept"], artist=login["username"])
             progress.stage("Uploading to Soundgasm", os.path.basename(path))
-            url = s.upload(path, r["title"], r["description"], upload_page=page, on_progress=progress.report)
+            landed = s.upload(path, r["title"], r["description"], upload_page=page, on_progress=progress.report)
+            # it's taken: note that now, so a second click can't upload it twice
+            d.update(soundgasm_url=None, uploaded=time.strftime("%Y-%m-%d %H:%M:%S"), file=os.path.basename(path))
+            publish.save(p, d)
+            progress.stage("Waiting for Soundgasm", "it takes a few minutes to process an upload")
+            url = s.find(r["title"], before, landed, wait=a.wait, on_wait=progress.report)
         except publish.UploadError as e:
+            log(f"error: {e}")
             raise SystemExit(str(e))
-        d.update(soundgasm_url=url, uploaded=time.strftime("%Y-%m-%d %H:%M:%S"), file=os.path.basename(path))
+        if not url:
+            print(f"Uploaded. Soundgasm is still processing it; booth publish {a.name} --find "
+                  "picks up the link once it shows up on your profile.")
+            return
+        d.update(soundgasm_url=url)
         publish.save(p, d)
         print(f"on Soundgasm: {url}")
     if a.reddit:
@@ -444,6 +490,9 @@ def main(argv=None):
     s.add_argument("--check", action="store_true", help="log in and read Soundgasm's upload form; uploads nothing")
     s.add_argument("--yes", action="store_true", help="don't ask before uploading")
     s.add_argument("--again", action="store_true", help="upload even if this project is already up")
+    s.add_argument("--find", action="store_true", help="look for this title on your Soundgasm profile and note its link")
+    s.add_argument("--wait", type=float, default=None,
+                   help="seconds to wait for Soundgasm to process an upload (default 300 after an upload, 0 for --find)")
     s.add_argument("--no-open", action="store_true", help="print Reddit's URL instead of opening it")
     s.add_argument("--json", action="store_true", help="the draft as JSON (for Booth.app)")
     s.set_defaults(fn=cmd_publish)
@@ -508,7 +557,7 @@ def _confine(a):
     from .asr_models import ALL_MODELS
     models_missing = any(not os.path.exists(os.path.join(MODELS, f"ggml-{m}.bin")) for m in ALL_MODELS)
     pol.web = (a.cmd in ("models", "sfx")
-               or (a.cmd == "publish" and (a.login or a.check or a.soundgasm))
+               or (a.cmd == "publish" and (a.login or a.check or a.soundgasm or a.find))
                or (a.cmd == "new" and _is_url(a.source))
                or (a.cmd == "profile" and a.action == "make" and len(a.args) > 1 and _is_url(a.args[1]))
                or (a.cmd == "all" and not a.no_sfx)

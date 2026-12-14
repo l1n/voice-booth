@@ -288,11 +288,12 @@ class _Body:
 class Soundgasm:
     """A logged-in session on Soundgasm (or a stand-in at BOOTH_SOUNDGASM_URL, for tests)."""
 
-    def __init__(self, base=SOUNDGASM):
+    def __init__(self, base=SOUNDGASM, log=None):
         self.base = base
         self.jar = http.cookiejar.CookieJar()
         self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
         self.user = None
+        self.log = log or (lambda msg: None)
 
     def _open(self, rq, timeout):
         try:
@@ -327,9 +328,13 @@ class Soundgasm:
         if "/login" in urllib.parse.urlparse(url).path or 'type="password"' in page:
             raise UploadError("Soundgasm didn't accept that username and password.")
         self.user = username
+        self.log(f"logged in as {username}")
         return page
 
     def upload(self, path, title, description, upload_page=None, on_progress=None):
+        """Send the file. Soundgasm takes a few minutes to process an upload before it shows up on
+        your profile, so this returns as soon as Soundgasm has taken it (where it sent us next);
+        find() waits for the page. Raises UploadError if Soundgasm turned it down."""
         page = upload_page or self._get("/upload")[1]
         plan = upload_plan(page)
         if plan["title_max"] and len(title) > plan["title_max"]:
@@ -343,41 +348,81 @@ class Soundgasm:
         ext = os.path.splitext(path)[1].lower()
         ctype = {".mp3": "audio/mpeg", ".m4a": "audio/mp4"}.get(ext, "application/octet-stream")
         body = _Body(fields, plan["file"], path, os.path.basename(path), ctype, on_progress)
-        before = set(self.sounds())
-        url, page = self._post(plan["action"] or "/upload", body, {"Content-Type": f"multipart/form-data; boundary={body.boundary}",
-                                              "Content-Length": str(body.length),
-                                              "Referer": self.base + "/upload"}, timeout=600)
+        self.log(f"uploading {os.path.basename(path)} ({os.path.getsize(path)} bytes) as "
+                 f"{plan['file']}; title {len(title)} characters, description {len(description)}")
+        url, after = self._post(plan["action"] or "/upload", body, {"Content-Type": f"multipart/form-data; boundary={body.boundary}",
+                                               "Content-Length": str(body.length),
+                                               "Referer": self.base + "/upload"}, timeout=600)
+        said = " ".join(_new_text(page, after))
+        self.log(f"Soundgasm took the upload to {url}" + (f"; the page says: {said[:500]}" if said else ""))
         if urllib.parse.urlparse(url).path.rstrip("/").endswith("/upload") and \
-                any(x["type"] == "file" for f in parse_forms(page) for x in f["fields"]):
-            # the form came back: Soundgasm turned the upload down; say why if it does
-            text = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", page)))
-            why = re.search(r"((?:The|You|Please|File|Invalid|Error)[^.]{5,160}\.)", text)
-            raise UploadError("Soundgasm didn't take the upload" + (f": {why.group(1)}" if why else "."))
-        return self.find(title, before, url)
+                any(x["type"] == "file" for f in parse_forms(after) for x in f["fields"]) and REFUSED.search(said):
+            # the form came back with a complaint
+            raise UploadError(f"Soundgasm didn't take the upload: {said[:300]}")
+        return url
 
     def sounds(self):
-        """Links to this account's sounds, newest first."""
+        """Links to this account's sounds, newest first (not the links under them, such as /setPrivate)."""
         _, page = self._get(f"/u/{urllib.parse.quote(self.user)}")
         pre = f"/u/{self.user}/"
         out = []
         for h in re.findall(r"""href\s*=\s*["']([^"']+)["']""", page):
-            p = urllib.parse.urlparse(urllib.parse.urljoin(self.base + "/", h)).path
-            if p.startswith(pre) and len(p) > len(pre) and p not in out:
+            p = urllib.parse.urlparse(urllib.parse.urljoin(self.base + "/", h)).path.rstrip("/")
+            if p.startswith(pre) and p[len(pre):] and "/" not in p[len(pre):] and p not in out:
                 out.append(p)
         return out
 
-    def find(self, title, before, landed):
-        """The new sound's page: where the upload landed, else the new link on the profile."""
-        p = urllib.parse.urlparse(landed).path
-        if p.startswith(f"/u/{self.user}/") and p not in before:
+    def find(self, title, before=None, landed="", wait=0, poll=None, on_wait=None):
+        """The sound's page on your profile: where the upload landed, else the newest sound named
+        like `title` (or, just after an upload, any sound that wasn't there before). Soundgasm takes
+        a few minutes to process an upload, so this looks again every `poll` seconds for up to
+        `wait` seconds. None if it isn't there yet."""
+        p = urllib.parse.urlparse(landed).path.rstrip("/")
+        pre = f"/u/{self.user}/"
+        if before is not None and p.startswith(pre) and "/" not in p[len(pre):] and p not in before:
             return self.base + p
-        for _ in range(3):
-            new = [s for s in self.sounds() if s not in before]
-            if new:
-                return self.base + new[0]
-            time.sleep(2)
-        raise UploadError("The upload went through but Booth couldn't find the new page on your "
-                          "Soundgasm profile; check it there.")
+        want = _key(title)[:40]
+        poll = poll or max(0.05, min(15.0, wait / 20))
+        t0 = time.time()
+        while True:
+            have = self.sounds()
+            named = [s for s in have if _key(s.rsplit("/", 1)[-1])[:40] == want]
+            if before is not None:
+                new = [s for s in have if s not in before]
+                hit = next((s for s in new if s in named), new[0] if new else None)
+            else:
+                hit = named[0] if named else None
+            if hit:
+                self.log(f"found {self.base + hit} after {time.time() - t0:.0f} s")
+                return self.base + hit
+            left = wait - (time.time() - t0)
+            if left <= 0:
+                self.log(f"not on the profile yet after {time.time() - t0:.0f} s")
+                return None
+            if on_wait:
+                on_wait(min(1.0, (time.time() - t0) / wait) if wait else 1.0)
+            time.sleep(min(poll, left))
+
+
+# Words in what Soundgasm newly shows after an upload that mean it was turned down.
+REFUSED = re.compile(r"not allowed|not permitted|did ?n[o']t|exceed|larger than|too (large|big|long)|invalid|"
+                     r"error|fail|could ?n[o']t|unable|required|must|missing|banned|forbidden", re.I)
+
+
+def _key(s):
+    """A title or a page's name as letters and digits, to tell whether they name the same sound."""
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _texts(page):
+    page = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", page)
+    return [t for t in (re.sub(r"\s+", " ", html.unescape(x)).strip() for x in re.split(r"<[^>]+>", page)) if t]
+
+
+def _new_text(before, after):
+    """The bits of text on `after` that weren't on `before`: what a page says about a form just sent."""
+    seen = set(_texts(before))
+    return [t for t in _texts(after) if t not in seen]
 
 
 def audio_for(project, accept="", artist=None, log=print):

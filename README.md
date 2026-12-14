@@ -108,7 +108,10 @@ gets `[Script Fill]` after the name. Edit any of it; your changes are kept with 
 - **Soundgasm** has no API, so Booth logs in as you and submits its upload form. Save your login
   once with **Booth ▸ Soundgasm Login…**. It's kept in your library, readable only by you, and
   sent only to soundgasm.net. Booth asks before every upload, since an upload goes public on
-  your profile.
+  your profile. Soundgasm takes a few minutes to process an upload before it shows up there, so
+  Booth waits, and keeps checking while the Publish window is open. It won't upload a release
+  twice, even while the first copy is still processing. What each upload did is logged in the
+  project's `build/publish/publish.log`.
 - **Reddit's** API needs Reddit's approval these days, so Booth doesn't post for you. It opens the
   submit page with the title and the Soundgasm link filled in, and copies the post's body for
   you to paste. You pick flair and click Post.
@@ -161,6 +164,7 @@ clips are used by default, and `build/credits.txt` lists the attributions CC-BY 
 ./booth publish --login                       # save your Soundgasm login
 ./booth publish <name>                        # show the post (edit it in <project>/publish.json)
 ./booth publish <name> --soundgasm --reddit   # upload (asks first), then open Reddit
+./booth publish <name> --find                 # pick up the link once Soundgasm has processed it
 ```
 
 ## Tests

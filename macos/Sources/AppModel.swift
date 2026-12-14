@@ -38,6 +38,7 @@ final class AppModel: ObservableObject {
     @Published var showImport = false
     @Published var showPublish = false
     @Published var publishDraft: PublishDraft?
+    @Published var findingOnSoundgasm = false
     /// A short confirmation shown in the status bar ("Saved", "Exported …").
     @Published var flash: String?
     @Published var doc: ScriptDoc?

@@ -1,19 +1,21 @@
 """Publishing without the real sites: a stand-in Soundgasm on localhost (login with a CSRF token,
 session cookie, multipart upload form, profile page) and the Reddit submit link.
 Run: result/bin/python3 -I tests/publish_test.py"""
-import email.parser, email.policy, http.server, json, os, re, secrets, sys, tempfile, threading, urllib.parse
+import argparse, contextlib, email.parser, email.policy, http.server, io, json, os, re, secrets, sys, tempfile, \
+    threading, time, urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 LIB = tempfile.mkdtemp(prefix="booth-publish-")
 os.environ["BOOTH_HOME"] = LIB
-from booth import publish  # noqa: E402
 
 USER, PASSWORD = "testvoice", "correct horse"
 
 
 class Fake(http.server.BaseHTTPRequestHandler):
     sessions, sounds, received = {}, [], []
+    processing = []            # (ready at, slug, title): Soundgasm takes a while before a sound shows up
+    delay = 0.4
     form_extra = ""            # extra fields in the upload form, per test
     reject = False             # re-show the form with an error instead of accepting
 
@@ -41,7 +43,10 @@ class Fake(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _upload_form(self, s, error=""):
-        return (f"<html><body>{error}<form action='/upload' method='post' enctype='multipart/form-data'>"
+        # the standing warning uses words a refusal would, so only what's new on the page may count
+        return (f"<html><body><p>Uploads take a few minutes to process. DON'T upload anything you are not "
+                f"authorized to! Uploads must be under 1GB.</p>{error}"
+                "<form action='/upload' method='post' enctype='multipart/form-data'>"
                 f"<input type='hidden' name='csrf_test_name' value='{s['csrf']}' />"
                 "<input type='text' name='title' maxlength='240' />"
                 "<textarea name='description'></textarea>"
@@ -60,9 +65,15 @@ class Fake(http.server.BaseHTTPRequestHandler):
         if path == "/upload":
             if not s["user"]:
                 return self._send(302, "", sid, "/login")
-            return self._send(200, self._upload_form(s), sid)
+            flash, s["flash"] = s.get("flash", ""), ""
+            return self._send(200, self._upload_form(s, flash), sid)
         if path == f"/u/{USER}":
-            links = "".join(f"<a href='/u/{USER}/{slug}'>{t}</a>" for slug, t in reversed(self.sounds))
+            for x in [x for x in Fake.processing if x[0] <= time.time()]:
+                Fake.processing.remove(x)
+                Fake.sounds.append(x[1:])
+            links = "".join(f"<a href='/u/{USER}/{slug}'>{t}</a>"
+                            + (f" <a href='/u/{USER}/{slug}/setPrivate'>private</a>" if s["user"] else "")
+                            for slug, t in reversed(self.sounds))
             return self._send(200, f"<html>{links}<a href='/u/{USER}'>profile</a></html>", sid)
         if path.startswith(f"/u/{USER}/"):
             return self._send(200, "<html>a sound</html>", sid)
@@ -88,15 +99,18 @@ class Fake(http.server.BaseHTTPRequestHandler):
             Fake.received.append(got)
             if Fake.reject or got.get("csrf_test_name") != s["csrf"] or not s["user"]:
                 return self._send(200, self._upload_form(s, "<p class='error'>The filetype you are attempting to upload is not allowed.</p>"), sid)
-            slug = re.sub(r"[^A-Za-z0-9]+", "-", got["title"]).strip("-")
-            Fake.sounds.append((slug, got["title"]))
-            return self._send(302, "", sid, f"/u/{USER}")
+            slug = re.sub(r"-+", "-", re.sub(r"[^A-Za-z0-9 -]", "", got["title"]).replace(" ", "-")).strip("-")
+            Fake.processing.append((time.time() + Fake.delay, slug, got["title"]))
+            s["flash"] = "<div class='alert'>Upload complete! It will show up in your account shortly.</div>"
+            return self._send(302, "", sid, "/upload")
         self._send(404, "nope", sid)
 
 
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 BASE = f"http://127.0.0.1:{srv.server_address[1]}"
+os.environ["BOOTH_SOUNDGASM_URL"] = BASE
+from booth import cli, publish  # noqa: E402
 
 # a project as `booth new` leaves it
 proj = os.path.join(LIB, "projects", "demo")
@@ -137,12 +151,16 @@ except publish.UploadError:
 s = publish.Soundgasm(BASE)
 page = s.login(USER, PASSWORD)
 fracs = []
-url = s.upload(audio, r["title"], r["description"], upload_page=page, on_progress=fracs.append)
+before = set(s.sounds())
+landed = s.upload(audio, r["title"], r["description"], upload_page=page, on_progress=fracs.append)
 got = Fake.received[-1]
 checks["upload sends title, description, CSRF token and the file intact"] = (
     got["title"] == r["title"] and got["description"] == r["description"]
     and got["csrf_test_name"] and got["audio_file"] == open(audio, "rb").read() and got["_filename"] == "x.mp3")
-checks["the new sound's page is found"] = url == f"{BASE}/u/{USER}/F4F-Rainy-Day-In-Cozy-Kissing-Rain-SFX"
+checks["an upload Soundgasm is still processing isn't found yet"] = s.find(r["title"], before, landed) is None
+url = s.find(r["title"], before, landed, wait=5)
+checks["the new sound's page is found once it's processed"] = url == f"{BASE}/u/{USER}/F4F-Rainy-Day-In-Cozy-Kissing-Rain-SFX"
+checks["a sound is found by its title alone, not its /setPrivate link"] = s.find(r["title"]) == url
 checks["upload progress reaches 100%"] = bool(fracs) and abs(fracs[-1] - 1.0) < 1e-9 and fracs == sorted(fracs)
 
 d.update(soundgasm_url=url)
@@ -179,7 +197,52 @@ publish.save_login(USER, PASSWORD)
 checks["the login file is private (0600)"] = (os.stat(publish.LOGIN_FILE).st_mode & 0o777) == 0o600 \
     and publish.load_login() == {"username": USER, "password": PASSWORD}
 
+# `booth publish` itself: a second project, uploaded once and never twice
+proj2 = os.path.join(LIB, "projects", "demo2")
+os.makedirs(os.path.join(proj2, "build"))
+open(os.path.join(proj2, "source.html"), "w").write(
+    "<html><head><title>somewriter: [F4F] Snow Day [Cozy] - scriptbin</title></head><body></body></html>")
+json.dump({"source": "https://scriptbin.works/u/somewriter/snow-day"}, open(os.path.join(proj2, "project.json"), "w"))
+publish.audio_for = lambda project, accept="", artist=None, log=print: audio
+pj = os.path.join(proj2, "publish.json")
+
+
+def run(**kw):
+    a = dict(name="demo2", soundgasm=False, find=False, again=False, yes=True, wait=5, reddit=False,
+             login=False, check=False, json=False, no_open=True)
+    a.update(kw)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            cli.cmd_publish(argparse.Namespace(**a))
+        return 0, out.getvalue()
+    except SystemExit as e:
+        return 1, str(e)
+
+
+code, out = run(soundgasm=True)
+saved = json.load(open(pj))
+checks["booth publish uploads, waits for processing, and keeps the link"] = (
+    code == 0 and saved.get("soundgasm_url", "").endswith("/F4F-Snow-Day-Cozy") and saved.get("uploaded"))
+code, out = run(soundgasm=True)
+checks["it won't upload a project twice"] = code == 1 and "already on Soundgasm" in out
+json.dump({"uploaded": "2026-01-01 10:00:00"}, open(pj, "w"))
+code, out = run(soundgasm=True)
+checks["nor while Soundgasm is still processing the first upload"] = code == 1 and "still be processing" in out
+os.remove(pj)
+code, out = run(soundgasm=True)
+checks["nor when the title is already on the profile"] = code == 1 and "already has a sound with this title" in out
+code, out = run(find=True)
+checks["--find picks up the link"] = code == 0 and json.load(open(pj)).get("soundgasm_url", "").endswith("/F4F-Snow-Day-Cozy")
+Fake.delay = 30
+code, out = run(soundgasm=True, again=True, wait=0.3)
+checks["an upload still processing is noted, so it can't go twice"] = code == 0 and "still processing" in out \
+    and json.load(open(pj)).get("uploaded") and not json.load(open(pj)).get("soundgasm_url")
+logf = open(os.path.join(proj2, "build", "publish", "publish.log")).read()
+checks["what happened is logged, without the password"] = "took the upload" in logf and PASSWORD not in logf
+
 srv.shutdown()
+checks = {k: bool(v) for k, v in checks.items()}
 for k, ok in checks.items():
     print(("  ok   " if ok else "  FAIL ") + k)
 print(f"{sum(checks.values())}/{len(checks)} pass")
