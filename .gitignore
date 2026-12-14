@@ -11,3 +11,4 @@ sfxroles.local.json
 dist/
 .soundgasm_login
 publish.local.json
+.soundgasm_upload.lock

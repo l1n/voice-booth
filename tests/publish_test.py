@@ -18,6 +18,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
     delay = 0.4
     form_extra = ""            # extra fields in the upload form, per test
     reject = False             # re-show the form with an error instead of accepting
+    silent = False             # re-show the bare form, as Soundgasm does for a title with emoji
 
     def log_message(self, *a):
         pass
@@ -48,7 +49,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
                 f"authorized to! Uploads must be under 1GB.</p>{error}"
                 "<form action='/upload' method='post' enctype='multipart/form-data'>"
                 f"<input type='hidden' name='csrf_test_name' value='{s['csrf']}' />"
-                "<input type='text' name='title' maxlength='240' />"
+                "<input type='text' name='title' />"
                 "<textarea name='description'></textarea>"
                 f"{self.form_extra}"
                 "<input type='file' name='audio_file' accept='.mp3,.m4a' />"
@@ -97,11 +98,16 @@ class Fake(http.server.BaseHTTPRequestHandler):
             got = {k: (p.get_payload(decode=True) if p.get_filename() else p.get_content()) for k, p in parts.items()}
             got["_filename"] = parts["audio_file"].get_filename() if "audio_file" in parts else None
             Fake.received.append(got)
+            if len(got.get("title", "")) > 256:
+                return self._send(200, self._upload_form(s, "<p>The Title field can not exceed 256 characters in length.</p>"
+                                                            f"<p>{got.get('description', '')}</p>"), sid)
+            if Fake.silent or any(ord(c) > 0xFFFF for c in got.get("title", "") + got.get("description", "")):
+                return self._send(200, self._upload_form(s), sid)
             if Fake.reject or got.get("csrf_test_name") != s["csrf"] or not s["user"]:
                 return self._send(200, self._upload_form(s, "<p class='error'>The filetype you are attempting to upload is not allowed.</p>"), sid)
             slug = re.sub(r"-+", "-", re.sub(r"[^A-Za-z0-9 -]", "", got["title"]).replace(" ", "-")).strip("-")
             Fake.processing.append((time.time() + Fake.delay, slug, got["title"]))
-            s["flash"] = "<div class='alert'>Upload complete! It will show up in your account shortly.</div>"
+            s["flash"] = "<div class='alert'>Your file was successfully uploaded!</div>"
             return self._send(302, "", sid, "/upload")
         self._send(404, "nope", sid)
 
@@ -131,6 +137,12 @@ r = publish.rendered(d)
 checks["title is the script's full title"] = d["title"] == "[F4F] Rainy Day In [Cozy] [Kissing] [Rain SFX]"
 checks["reddit title puts [Script Fill] after the name"] = \
     d["reddit_title"] == "[F4F] Rainy Day In [Script Fill] [Cozy] [Kissing] [Rain SFX]"
+checks["the writer's [Script Offer] becomes [Script Fill]"] = \
+    publish.with_fill_tag("[F4F] Name [Script Offer] [Cozy]") == "[F4F] Name [Script Fill] [Cozy]"
+checks["Soundgasm text leaves out emoji"] = \
+    publish.soundgasm_text("[F4F] \U0001F346 Name \U0001F346 [Tag]") == "[F4F] Name [Tag]" \
+    and publish.soundgasm_text("a \u2764\ufe0f b\n\nc") == "a \u2764\ufe0f b\n\nc" \
+    and publish.soundgasm_text("x \U0001F469\U0001F3FD\u200d\U0001F4BB y \u2764\ufe0f\u200d\U0001F525 z") == "x y \u2764\ufe0f z"
 checks["[Script Fill] isn't added twice"] = publish.with_fill_tag(d["reddit_title"]) == d["reddit_title"]
 checks["a too-long reddit title drops tags from the end"] = \
     len(publish.with_fill_tag("[F4F] Name " + "[tag] " * 80)) <= 300
@@ -157,6 +169,7 @@ got = Fake.received[-1]
 checks["upload sends title, description, CSRF token and the file intact"] = (
     got["title"] == r["title"] and got["description"] == r["description"]
     and got["csrf_test_name"] and got["audio_file"] == open(audio, "rb").read() and got["_filename"] == "x.mp3")
+Fake.sounds.append(("F4M-Someone-Elses-Upload", "[F4M] Someone Else's Upload"))   # another upload, landing meanwhile
 checks["an upload Soundgasm is still processing isn't found yet"] = s.find(r["title"], before, landed) is None
 url = s.find(r["title"], before, landed, wait=5)
 checks["the new sound's page is found once it's processed"] = url == f"{BASE}/u/{USER}/F4F-Rainy-Day-In-Cozy-Kissing-Rain-SFX"
@@ -187,11 +200,24 @@ try:
 except publish.UploadError as e:
     checks["a refused upload is an error, with Soundgasm's reason"] = "filetype" in str(e)
 Fake.reject = False
+n = len(Fake.received)
 try:
-    s.upload(audio, "x" * 241, "d")
+    s.upload(audio, "x" * 257, "d")
     checks["an over-long title is caught before sending"] = False
 except publish.UploadError as e:
-    checks["an over-long title is caught before sending"] = "240" in str(e)
+    checks["an over-long title is caught before sending"] = "256" in str(e) and len(Fake.received) == n
+long = "[F4F] Name " + " ".join(f"[tag {i}]" for i in range(40))
+checks["the Soundgasm title is fitted to 256 by dropping tags from the end"] = (
+    len(publish.fit_title(long, 256)) <= 256 and long.startswith(publish.fit_title(long, 256))
+    and publish.fit_title(long, 256).endswith("]"))
+publish.SOUNDGASM_TITLE_MAX, keep_max = 10_000, publish.SOUNDGASM_TITLE_MAX
+try:
+    s.upload(audio, "y" * 257, "about the sound")
+    checks["Soundgasm's own reason for a refusal is passed on"] = False
+except publish.UploadError as e:
+    checks["Soundgasm's own reason for a refusal is passed on"] = \
+        "can not exceed 256" in str(e) and "about the sound" not in str(e)
+publish.SOUNDGASM_TITLE_MAX = keep_max
 
 publish.save_login(USER, PASSWORD)
 checks["the login file is private (0600)"] = (os.stat(publish.LOGIN_FILE).st_mode & 0o777) == 0o600 \
@@ -238,6 +264,25 @@ Fake.delay = 30
 code, out = run(soundgasm=True, again=True, wait=0.3)
 checks["an upload still processing is noted, so it can't go twice"] = code == 0 and "still processing" in out \
     and json.load(open(pj)).get("uploaded") and not json.load(open(pj)).get("soundgasm_url")
+Fake.delay, Fake.silent = 0.4, True
+code, out = run(soundgasm=True, again=True, wait=0.5)
+checks["an upload Soundgasm doesn't confirm, and that never shows up, is an error"] = \
+    code == 1 and "without saying the upload went through" in out
+Fake.silent = False
+try:
+    s.upload(audio, "[F4F] \U0001F346 Name", "d")
+    checks["emoji are caught before sending"] = False
+except publish.UploadError as e:
+    checks["emoji are caught before sending"] = "\U0001F346" in str(e)
+proj3 = os.path.join(LIB, "projects", "demo3")
+os.makedirs(os.path.join(proj3, "build"))
+open(os.path.join(proj3, "source.html"), "w").write(
+    "<html><head><title>somewriter: [F4F] \U0001F346 Big Night \U0001F346 [Script Offer] [Cozy] - scriptbin</title></head></html>")
+json.dump({"source": "https://scriptbin.works/s/abc"}, open(os.path.join(proj3, "project.json"), "w"))
+d3 = publish.draft(proj3)
+checks["the Soundgasm title drops emoji; the Reddit title keeps them"] = (
+    d3["title"] == "[F4F] Big Night [Script Offer] [Cozy]"
+    and d3["reddit_title"] == "[F4F] \U0001F346 Big Night \U0001F346 [Script Fill] [Cozy]")
 logf = open(os.path.join(proj2, "build", "publish", "publish.log")).read()
 checks["what happened is logged, without the password"] = "took the upload" in logf and PASSWORD not in logf
 

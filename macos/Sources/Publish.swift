@@ -177,7 +177,7 @@ struct PublishSheet: View {
                         if let who = d?.logged_in_as { Text("as \(who)").foregroundStyle(.secondary) }
                         Button(d?.logged_in_as == nil ? "Set Login…" : "Change Login…") { m.setSoundgasmLogin() }
                     }
-                    labeled("Title", count: title.count) {
+                    labeled("Title", count: title.count, max: 256) {
                         TextField("Title", text: $title, axis: .vertical).lineLimit(3...5)
                     }
                     labeled("Description") { editor($desc, height: 110) }
@@ -205,7 +205,7 @@ struct PublishSheet: View {
                                 m.uploadToSoundgasm()
                             }
                         }
-                        .disabled(m.isBusy || d?.logged_in_as == nil || title.isEmpty)
+                        .disabled(m.isBusy || d?.logged_in_as == nil || title.isEmpty || title.count > 256)
                     }
                 }
                 .padding(6)

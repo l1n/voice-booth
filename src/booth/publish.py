@@ -26,6 +26,7 @@ SOUNDGASM = os.environ.get("BOOTH_SOUNDGASM_URL", "https://soundgasm.net").rstri
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) voice-booth"
 FILL_TAG = "[Script Fill]"
 REDDIT_TITLE_MAX = 300
+SOUNDGASM_TITLE_MAX = 256        # Soundgasm's own limit; its form doesn't say so
 
 DESCRIPTION = "Script by u/{writer}\n\n{summary}\n\n{script_url}"
 BODY = "{soundgasm}\n\nScript by u/{writer}: {script_url}\n\n{summary}"
@@ -47,15 +48,33 @@ def script_summary(project):
 
 
 def with_fill_tag(title):
-    """'[F4F] Name [tag] [tag]' -> '[F4F] Name [Script Fill] [tag] [tag]' (where fills put it)."""
+    """'[F4F] Name [tag] [tag]' -> '[F4F] Name [Script Fill] [tag] [tag]' (where fills put it).
+    The writer's own [Script Offer] tag becomes [Script Fill] where it stands."""
     if FILL_TAG.lower() in title.lower():
         return title
-    m = re.match(r"^((?:\s*\[[^\]]*\])*)(.*?)(\s*\[.*)?$", title, re.S)
-    lead, name, tags = m.group(1).strip(), m.group(2).strip(), (m.group(3) or "").strip()
-    out = " ".join(x for x in (lead, name, FILL_TAG, tags) if x)
-    while len(out) > REDDIT_TITLE_MAX and re.search(r"\s*\[[^\]]*\]\s*$", out):
-        out = re.sub(r"\s*\[[^\]]*\]\s*$", "", out)             # too long: drop tags from the end
-    return out
+    if re.search(r"\[\s*script\s+offer\s*\]", title, re.I):
+        out = re.sub(r"\[\s*script\s+offer\s*\]", FILL_TAG, title, count=1, flags=re.I)
+    else:
+        m = re.match(r"^((?:\s*\[[^\]]*\])*)(.*?)(\s*\[.*)?$", title, re.S)
+        lead, name, tags = m.group(1).strip(), m.group(2).strip(), (m.group(3) or "").strip()
+        out = " ".join(x for x in (lead, name, FILL_TAG, tags) if x)
+    return fit_title(out, REDDIT_TITLE_MAX)
+
+
+def soundgasm_text(text):
+    """Soundgasm silently drops an upload with emoji in its title or description (characters past
+    U+FFFF, which its database can't store), so they're left out there; Reddit keeps them."""
+    out = re.sub(r"[\U00010000-\U0010FFFF][\ufe0f\U0001F3FB-\U0001F3FF]*(?:\u200d\S\ufe0f?)*", "", text)
+    out = re.sub(r"\u200d+(?=\s|$)|(?<=\s)\u200d+", "", out)          # a joiner left with nothing to join
+    out = "".join(c for c in out if ord(c) <= 0xFFFF)
+    return "\n".join(re.sub(r"[ \t]{2,}", " ", l).strip() for l in out.split("\n")).strip()
+
+
+def fit_title(title, limit):
+    """Too long for the site: drop whole tags from the end (the warnings up front stay)."""
+    while len(title) > limit and re.search(r"\s*\[[^\]]*\]\s*$", title):
+        title = re.sub(r"\s*\[[^\]]*\]\s*$", "", title)
+    return title
 
 
 def subreddits_for(title):
@@ -89,11 +108,12 @@ def draft(project):
     si = script_info(project)
     s = _saved(project)
     full = si["full_title"] or export_title(project)
-    d = {"title": s.get("title") or full,
+    base = s.get("title") or full
+    d = {"title": fit_title(soundgasm_text(base), SOUNDGASM_TITLE_MAX),
          "description": s.get("description") or DESCRIPTION,
          "body": s.get("body") or BODY,
          "soundgasm_url": s.get("soundgasm_url"), "uploaded": s.get("uploaded"), "file": s.get("file")}
-    d["reddit_title"] = s.get("reddit_title") or with_fill_tag(d["title"])
+    d["reddit_title"] = s.get("reddit_title") or with_fill_tag(full if not s.get("title") else base)
     d["subreddits"] = s.get("subreddits") or subreddits_for(d["title"])
     d["vars"] = {"title": d["title"], "writer": si["writer"] or "", "script_url": si["url"] or "",
                  "summary": script_summary(project), "soundgasm": d["soundgasm_url"] or "{soundgasm}"}
@@ -115,7 +135,7 @@ def credit_lines(text, writer):
 def rendered(d):
     v = d["vars"]
     return {"title": d["title"],
-            "description": fill(credit_lines(d["description"], v["writer"]), v),
+            "description": soundgasm_text(fill(credit_lines(d["description"], v["writer"]), v)),
             "reddit_title": d["reddit_title"],
             "body": fill(credit_lines(d["body"], v["writer"]), v)}
 
@@ -294,6 +314,7 @@ class Soundgasm:
         self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
         self.user = None
         self.log = log or (lambda msg: None)
+        self.confirmed = False           # Soundgasm said the last upload went through
 
     def _open(self, rq, timeout):
         try:
@@ -337,8 +358,12 @@ class Soundgasm:
         find() waits for the page. Raises UploadError if Soundgasm turned it down."""
         page = upload_page or self._get("/upload")[1]
         plan = upload_plan(page)
-        if plan["title_max"] and len(title) > plan["title_max"]:
-            raise UploadError(f"The title is {len(title)} characters; Soundgasm takes at most {plan['title_max']}.")
+        wide = "".join(sorted({c for c in title + description if ord(c) > 0xFFFF}))
+        if wide:
+            raise UploadError(f"Soundgasm drops uploads with emoji in them without saying so: take out {wide}")
+        title_max = min(plan["title_max"] or SOUNDGASM_TITLE_MAX, SOUNDGASM_TITLE_MAX)
+        if len(title) > title_max:
+            raise UploadError(f"The title is {len(title)} characters; Soundgasm takes at most {title_max}.")
         if plan["description_max"] and len(description) > plan["description_max"]:
             raise UploadError(f"The description is {len(description)} characters; "
                               f"Soundgasm takes at most {plan['description_max']}.")
@@ -353,12 +378,15 @@ class Soundgasm:
         url, after = self._post(plan["action"] or "/upload", body, {"Content-Type": f"multipart/form-data; boundary={body.boundary}",
                                                "Content-Length": str(body.length),
                                                "Referer": self.base + "/upload"}, timeout=600)
-        said = " ".join(_new_text(page, after))
+        new = _new_text(page, after)
+        said = " ".join(new)
+        self.confirmed = bool(re.search(r"success", said, re.I))
         self.log(f"Soundgasm took the upload to {url}" + (f"; the page says: {said[:500]}" if said else ""))
-        if urllib.parse.urlparse(url).path.rstrip("/").endswith("/upload") and \
-                any(x["type"] == "file" for f in parse_forms(after) for x in f["fields"]) and REFUSED.search(said):
-            # the form came back with a complaint
-            raise UploadError(f"Soundgasm didn't take the upload: {said[:300]}")
+        why = [t for t in new if REFUSED.search(t)]
+        if why and urllib.parse.urlparse(url).path.rstrip("/").endswith("/upload") and \
+                any(x["type"] == "file" for f in parse_forms(after) for x in f["fields"]):
+            # the form came back with a complaint (and what we'd typed in it, which isn't the reason)
+            raise UploadError("Soundgasm didn't take the upload: " + " ".join(why)[:300])
         return url
 
     def sounds(self):
@@ -374,7 +402,8 @@ class Soundgasm:
 
     def find(self, title, before=None, landed="", wait=0, poll=None, on_wait=None):
         """The sound's page on your profile: where the upload landed, else the newest sound named
-        like `title` (or, just after an upload, any sound that wasn't there before). Soundgasm takes
+        like `title` (just after an upload, one that wasn't there before: another upload may land
+        meanwhile, so a sound that's merely new isn't taken for this one). Soundgasm takes
         a few minutes to process an upload, so this looks again every `poll` seconds for up to
         `wait` seconds. None if it isn't there yet."""
         p = urllib.parse.urlparse(landed).path.rstrip("/")
@@ -387,11 +416,7 @@ class Soundgasm:
         while True:
             have = self.sounds()
             named = [s for s in have if _key(s.rsplit("/", 1)[-1])[:40] == want]
-            if before is not None:
-                new = [s for s in have if s not in before]
-                hit = next((s for s in new if s in named), new[0] if new else None)
-            else:
-                hit = named[0] if named else None
+            hit = next((s for s in named if before is None or s not in before), None)
             if hit:
                 self.log(f"found {self.base + hit} after {time.time() - t0:.0f} s")
                 return self.base + hit
@@ -407,6 +432,14 @@ class Soundgasm:
 # Words in what Soundgasm newly shows after an upload that mean it was turned down.
 REFUSED = re.compile(r"not allowed|not permitted|did ?n[o']t|exceed|larger than|too (large|big|long)|invalid|"
                      r"error|fail|could ?n[o']t|unable|required|must|missing|banned|forbidden", re.I)
+
+
+def upload_lock():
+    """Held while uploading: Soundgasm silently dropped the second of two uploads sent at once."""
+    import fcntl
+    f = open(os.path.join(HOME, ".soundgasm_upload.lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
 
 
 def _key(s):

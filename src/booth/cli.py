@@ -319,6 +319,7 @@ def cmd_publish(a):
         progress.plan(["Preparing audio", "Uploading to Soundgasm", "Waiting for Soundgasm"])
         progress.stage("Preparing audio", "logging in")
         s = publish.Soundgasm(log=log)
+        lock = publish.upload_lock()     # one upload at a time  # noqa: F841
         try:
             page = s.login(login["username"], login["password"])
             plan = publish.upload_plan(page)
@@ -337,6 +338,10 @@ def cmd_publish(a):
         except publish.UploadError as e:
             log(f"error: {e}")
             raise SystemExit(str(e))
+        if not url and not s.confirmed:
+            raise SystemExit(f"Soundgasm showed its upload form again without saying the upload went through, "
+                             f"and it hasn't appeared on your profile. If it doesn't show up, upload again: "
+                             f"booth publish {a.name} --soundgasm --again  (--find picks it up if it does)")
         if not url:
             print(f"Uploaded. Soundgasm is still processing it; booth publish {a.name} --find "
                   "picks up the link once it shows up on your profile.")

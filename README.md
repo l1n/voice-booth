@@ -110,8 +110,10 @@ gets `[Script Fill]` after the name. Edit any of it; your changes are kept with 
   sent only to soundgasm.net. Booth asks before every upload, since an upload goes public on
   your profile. Soundgasm takes a few minutes to process an upload before it shows up there, so
   Booth waits, and keeps checking while the Publish window is open. It won't upload a release
-  twice, even while the first copy is still processing. What each upload did is logged in the
-  project's `build/publish/publish.log`.
+  twice, even while the first copy is still processing. Soundgasm quietly turns down a title over
+  256 characters or any emoji, so its title drops tags from the end to fit and leaves emoji out
+  (the Reddit title keeps them). What each upload did is logged in the project's
+  `build/publish/publish.log`.
 - **Reddit's** API needs Reddit's approval these days, so Booth doesn't post for you. It opens the
   submit page with the title and the Soundgasm link filled in, and copies the post's body for
   you to paste. You pick flair and click Post.
