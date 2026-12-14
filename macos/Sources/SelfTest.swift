@@ -168,6 +168,15 @@ enum SelfTest {
                     && m.displayName(outside.path) == "some-copy — booth", "")
         }
 
+        // 9. Publish: the draft `booth publish` prints decodes; nothing links to Reddit before an upload
+        if FileManager.default.fileExists(atPath: root.appendingPathComponent("projects/_synth").path) {
+            let (code, out) = sh(paths.launcher.path, ["publish", "_synth", "--json"], cwd: root)
+            let d = try? JSONDecoder().decode(PublishDraft.self, from: Data(out.utf8))
+            check("publish draft decodes (booth publish --json)",
+                  code == 0 && d.map { !$0.rendered.title.isEmpty && ($0.soundgasm_url != nil || $0.reddit_urls.isEmpty) } == true,
+                  d?.rendered.title ?? String(out.suffix(200)))
+        }
+
         print(allOK ? "SELFTEST PASS" : "SELFTEST FAIL")
         return allOK
     }

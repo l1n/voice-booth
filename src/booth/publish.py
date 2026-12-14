@@ -1,0 +1,395 @@
+"""Publish a finished project: upload the master to Soundgasm, then post it to Reddit.
+
+Soundgasm has no API. Booth logs in with your own account, which you save once (File ▸
+Soundgasm Login… or `booth publish --login`). The login lives in the library as
+`.soundgasm_login`, readable only by you. Booth then submits Soundgasm's own upload form.
+Nothing is uploaded without an explicit go-ahead (the app asks; the command line needs --yes or a "y").
+
+Reddit's API now needs Reddit's approval, so Booth doesn't post for you. It opens Reddit's submit
+page with the title and the Soundgasm link filled in, and puts the post's body on the
+clipboard. You choose flair, paste the body, and click Post.
+
+The draft (titles, description, body, subreddits) is saved in <project>/publish.json, so edits
+stick. Templates can use {title} {writer} {script_url} {summary} {soundgasm}. Which subreddits a
+post goes to comes from `publish.local.json` in the library:
+
+    {"subreddits": [{"match": "\\\\[F4F\\\\]", "to": ["SomeSub"]}, {"match": ".", "to": ["OtherSub"]}]}
+
+The first rule whose regex matches the title wins.
+"""
+import html, http.cookiejar, json, os, re, time, urllib.error, urllib.parse, urllib.request
+from html.parser import HTMLParser
+
+from .paths import HOME
+
+SOUNDGASM = os.environ.get("BOOTH_SOUNDGASM_URL", "https://soundgasm.net").rstrip("/")
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) voice-booth"
+FILL_TAG = "[Script Fill]"
+REDDIT_TITLE_MAX = 300
+
+DESCRIPTION = "Script by u/{writer}\n\n{summary}\n\n{script_url}"
+BODY = "{soundgasm}\n\nScript by u/{writer}: {script_url}\n\n{summary}"
+
+
+# draft ----------------------------------------------------------------------
+
+def script_summary(project):
+    """The script's own summary (scriptbin's "Summary", else its og:description)."""
+    p = os.path.join(project, "source.html")
+    if not os.path.exists(p):
+        return ""
+    h = open(p, encoding="utf-8", errors="replace").read()
+    m = re.search(r"<h4>\s*Summary\s*</h4>\s*<p>(.*?)</p>", h, re.S) or \
+        re.search(r'<meta[^>]+property="og:description"[^>]+content="([^"]*)"', h)
+    if not m:
+        return ""
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", m.group(1)))).strip()
+
+
+def with_fill_tag(title):
+    """'[F4F] Name [tag] [tag]' -> '[F4F] Name [Script Fill] [tag] [tag]' (where fills put it)."""
+    if FILL_TAG.lower() in title.lower():
+        return title
+    m = re.match(r"^((?:\s*\[[^\]]*\])*)(.*?)(\s*\[.*)?$", title, re.S)
+    lead, name, tags = m.group(1).strip(), m.group(2).strip(), (m.group(3) or "").strip()
+    out = " ".join(x for x in (lead, name, FILL_TAG, tags) if x)
+    while len(out) > REDDIT_TITLE_MAX and re.search(r"\s*\[[^\]]*\]\s*$", out):
+        out = re.sub(r"\s*\[[^\]]*\]\s*$", "", out)             # too long: drop tags from the end
+    return out
+
+
+def subreddits_for(title):
+    p = os.path.join(HOME, "publish.local.json")
+    if not os.path.exists(p):
+        return []
+    try:
+        rules = json.load(open(p)).get("subreddits", [])
+    except ValueError as e:
+        raise SystemExit(f"{p}: {e}")
+    for r in rules:
+        if re.search(r.get("match", "."), title, re.I):
+            return list(r.get("to", []))
+    return []
+
+
+def _saved(project):
+    p = os.path.join(project, "publish.json")
+    return json.load(open(p)) if os.path.exists(p) else {}
+
+
+def save(project, d):
+    keep = {k: d[k] for k in ("title", "description", "reddit_title", "body", "subreddits",
+                              "soundgasm_url", "uploaded", "file") if d.get(k) not in (None, "")}
+    json.dump(keep, open(os.path.join(project, "publish.json"), "w"), indent=1, ensure_ascii=False)
+
+
+def draft(project):
+    """Everything about the release: saved edits first, else what the script page says."""
+    from .render import script_info, export_title
+    si = script_info(project)
+    s = _saved(project)
+    full = si["full_title"] or export_title(project)
+    d = {"title": s.get("title") or full,
+         "description": s.get("description") or DESCRIPTION,
+         "body": s.get("body") or BODY,
+         "soundgasm_url": s.get("soundgasm_url"), "uploaded": s.get("uploaded"), "file": s.get("file")}
+    d["reddit_title"] = s.get("reddit_title") or with_fill_tag(d["title"])
+    d["subreddits"] = s.get("subreddits") or subreddits_for(d["title"])
+    d["vars"] = {"title": d["title"], "writer": si["writer"] or "", "script_url": si["url"] or "",
+                 "summary": script_summary(project), "soundgasm": d["soundgasm_url"] or "{soundgasm}"}
+    return d
+
+
+def fill(template, v):
+    """Fill {name}s that we know; leave anything else (and stray braces) as written."""
+    return re.sub(r"\{(\w+)\}", lambda m: str(v.get(m.group(1), m.group(0))), template).strip()
+
+
+def credit_lines(text, writer):
+    """Drop a 'Script by u/' line when the writer is unknown."""
+    if writer:
+        return text
+    return "\n".join(l for l in text.split("\n") if "u/{writer}" not in l and not l.strip().endswith("u/"))
+
+
+def rendered(d):
+    v = d["vars"]
+    return {"title": d["title"],
+            "description": fill(credit_lines(d["description"], v["writer"]), v),
+            "reddit_title": d["reddit_title"],
+            "body": fill(credit_lines(d["body"], v["writer"]), v)}
+
+
+def reddit_submit_urls(d):
+    """Reddit's submit page, one per subreddit, with the title and Soundgasm link filled in
+    (its submit page prefills only those two; the body goes on the clipboard)."""
+    if not d.get("soundgasm_url"):
+        return []
+    q = urllib.parse.urlencode({"url": d["soundgasm_url"], "title": d["reddit_title"]})
+    subs = [s.strip().removeprefix("r/").strip("/") for s in d["subreddits"] if s.strip()]
+    return [f"https://www.reddit.com/r/{s}/submit?{q}" for s in subs] or [f"https://www.reddit.com/submit?{q}"]
+
+
+# soundgasm ------------------------------------------------------------------
+
+LOGIN_FILE = os.path.join(HOME, ".soundgasm_login")
+
+
+def load_login():
+    if not os.path.exists(LOGIN_FILE):
+        return None
+    d = json.load(open(LOGIN_FILE))
+    return d if d.get("username") and d.get("password") else None
+
+
+def save_login(username, password):
+    fd = os.open(LOGIN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"username": username, "password": password}, f)
+    os.chmod(LOGIN_FILE, 0o600)
+
+
+class _Forms(HTMLParser):
+    """Every <form> on a page with its fields (inputs, textareas, selects)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.forms, self._f, self._ta, self._sel = [], None, None, None
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v if v is not None else "") for k, v in attrs}
+        if tag == "form":
+            self._f = {"action": a.get("action", ""), "method": a.get("method", "get").lower(),
+                       "enctype": a.get("enctype", ""), "fields": []}
+            self.forms.append(self._f)
+        elif self._f is None:
+            return
+        elif tag == "input":
+            self._f["fields"].append(dict(a, tag="input", type=a.get("type", "text").lower()))
+        elif tag == "textarea":
+            self._ta = dict(a, tag="textarea", type="textarea", value="")
+            self._f["fields"].append(self._ta)
+        elif tag == "select":
+            self._sel = dict(a, tag="select", type="select", value=None, options=[])
+            self._f["fields"].append(self._sel)
+        elif tag == "option" and self._sel is not None:
+            self._sel["options"].append(a.get("value", ""))
+            if "selected" in a or self._sel["value"] is None:
+                self._sel["value"] = a.get("value", "")
+        elif tag == "button" and a.get("name"):
+            self._f["fields"].append(dict(a, tag="button", type=a.get("type", "submit").lower()))
+
+    def handle_data(self, data):
+        if self._ta is not None:
+            self._ta["value"] += data
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._f = None
+        elif tag == "textarea":
+            self._ta = None
+        elif tag == "select":
+            self._sel = None
+
+
+def parse_forms(page):
+    p = _Forms()
+    p.feed(page)
+    return p.forms
+
+
+def upload_plan(page):
+    """Find Soundgasm's upload form and decide what goes in each field. Refuses (rather than
+    guessing) when the form asks for something Booth doesn't know how to answer."""
+    forms = [f for f in parse_forms(page) if any(x["type"] == "file" for x in f["fields"])]
+    if not forms:
+        raise UploadError("Soundgasm's upload page has no upload form (logged out, or the page changed).")
+    f = forms[0]
+    plan = {"action": f["action"], "file": None, "title": None, "description": None, "fixed": [],
+            "accept": "", "title_max": None, "description_max": None}
+    unknown = []
+    for x in f["fields"]:
+        name, t = x.get("name"), x["type"]
+        if not name:
+            continue
+        if t == "file":
+            plan["file"], plan["accept"] = name, x.get("accept", "")
+        elif t in ("hidden",):
+            plan["fixed"].append((name, x.get("value", "")))
+        elif t in ("submit", "button", "image"):
+            if not any(n == name for n, _ in plan["fixed"]):
+                plan["fixed"].append((name, x.get("value", "")))
+        elif re.search(r"title", name, re.I) and t in ("text", "textarea") and not plan["title"]:
+            plan["title"] = name
+            plan["title_max"] = int(x["maxlength"]) if x.get("maxlength", "").isdigit() else None
+        elif re.search(r"desc", name, re.I) and t in ("text", "textarea"):
+            plan["description"] = name
+            plan["description_max"] = int(x["maxlength"]) if x.get("maxlength", "").isdigit() else None
+        elif t == "select":
+            plan["fixed"].append((name, x.get("value") or ""))
+        elif t in ("checkbox", "radio"):
+            if "required" in x:
+                unknown.append(f"{name} ({t}, required)")
+            elif "checked" in x:
+                plan["fixed"].append((name, x.get("value", "on")))
+        elif "required" in x:
+            unknown.append(f"{name} ({t}, required)")
+    if not plan["title"]:
+        unknown.append("(no title field)")
+    if unknown:
+        raise UploadError("Soundgasm's upload form asks for things Booth doesn't fill in: "
+                          + ", ".join(unknown) + ". Upload this one by hand, and tell Booth's maintainer.")
+    return plan
+
+
+class UploadError(Exception):
+    pass
+
+
+class _Body:
+    """A multipart/form-data body streamed from disk, reporting progress as it's read."""
+
+    def __init__(self, fields, file_field, path, filename, ctype, on_progress=None):
+        self.boundary = "----booth" + os.urandom(12).hex()
+        b = self.boundary
+        head = b"".join(
+            f'--{b}\r\nContent-Disposition: form-data; name="{n}"\r\n\r\n'.encode() + v.encode() + b"\r\n"
+            for n, v in fields)
+        head += (f'--{b}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+                 f"Content-Type: {ctype}\r\n\r\n").encode()
+        self.parts = [head, path, f"\r\n--{b}--\r\n".encode()]
+        self.size = os.path.getsize(path)
+        self.length = len(head) + self.size + len(self.parts[2])
+        self.on_progress, self.sent = on_progress, 0
+        self._i, self._fh = 0, None
+
+    def read(self, n=-1):
+        n = 1 << 16 if n is None or n < 0 else n
+        while self._i < len(self.parts):
+            p = self.parts[self._i]
+            if isinstance(p, bytes):
+                self._i += 1
+                if p:
+                    return p
+                continue
+            if self._fh is None:
+                self._fh = open(p, "rb")
+            chunk = self._fh.read(n)
+            if chunk:
+                self.sent += len(chunk)
+                if self.on_progress:
+                    self.on_progress(self.sent / max(1, self.size))
+                return chunk
+            self._fh.close()
+            self._fh, self._i = None, self._i + 1
+        return b""
+
+
+class Soundgasm:
+    """A logged-in session on Soundgasm (or a stand-in at BOOTH_SOUNDGASM_URL, for tests)."""
+
+    def __init__(self, base=SOUNDGASM):
+        self.base = base
+        self.jar = http.cookiejar.CookieJar()
+        self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.user = None
+
+    def _open(self, rq, timeout):
+        try:
+            r = self.op.open(rq, timeout=timeout)
+            return r.geturl(), r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            raise UploadError(f"Soundgasm answered {e.code} {e.reason}.")
+        except (urllib.error.URLError, OSError) as e:
+            raise UploadError(f"Couldn't reach Soundgasm: {getattr(e, 'reason', e)}")
+
+    def _get(self, path):
+        return self._open(urllib.request.Request(self.base + path, headers={"User-Agent": UA}), 30)
+
+    def _post(self, path, data, headers, timeout=60):
+        """POST to a path on Soundgasm itself: a form's action may name another host, but your
+        login and audio only ever go to Soundgasm."""
+        url = self.base + (urllib.parse.urlparse(path).path or "/")
+        return self._open(urllib.request.Request(url, data=data, method="POST",
+                                                 headers=dict(headers, **{"User-Agent": UA})), timeout)
+
+    def login(self, username, password):
+        url, page = self._get("/login")
+        f = next((f for f in parse_forms(page) if any(x.get("type") == "password" for x in f["fields"])), None)
+        if f is None:
+            raise UploadError("Soundgasm's login page has changed; log in by hand.")
+        data = [(x["name"], x.get("value", "")) for x in f["fields"]
+                if x.get("name") and x["type"] in ("hidden", "submit")]
+        data += [("username", username), ("password", password)]
+        self._post(f["action"] or "/login", urllib.parse.urlencode(data).encode(),
+                   {"Content-Type": "application/x-www-form-urlencoded", "Referer": url})
+        url, page = self._get("/upload")
+        if "/login" in urllib.parse.urlparse(url).path or 'type="password"' in page:
+            raise UploadError("Soundgasm didn't accept that username and password.")
+        self.user = username
+        return page
+
+    def upload(self, path, title, description, upload_page=None, on_progress=None):
+        page = upload_page or self._get("/upload")[1]
+        plan = upload_plan(page)
+        if plan["title_max"] and len(title) > plan["title_max"]:
+            raise UploadError(f"The title is {len(title)} characters; Soundgasm takes at most {plan['title_max']}.")
+        if plan["description_max"] and len(description) > plan["description_max"]:
+            raise UploadError(f"The description is {len(description)} characters; "
+                              f"Soundgasm takes at most {plan['description_max']}.")
+        fields = list(plan["fixed"]) + [(plan["title"], title)]
+        if plan["description"]:
+            fields.append((plan["description"], description))
+        ext = os.path.splitext(path)[1].lower()
+        ctype = {".mp3": "audio/mpeg", ".m4a": "audio/mp4"}.get(ext, "application/octet-stream")
+        body = _Body(fields, plan["file"], path, os.path.basename(path), ctype, on_progress)
+        before = set(self.sounds())
+        url, page = self._post(plan["action"] or "/upload", body, {"Content-Type": f"multipart/form-data; boundary={body.boundary}",
+                                              "Content-Length": str(body.length),
+                                              "Referer": self.base + "/upload"}, timeout=600)
+        if urllib.parse.urlparse(url).path.rstrip("/").endswith("/upload") and \
+                any(x["type"] == "file" for f in parse_forms(page) for x in f["fields"]):
+            # the form came back: Soundgasm turned the upload down; say why if it does
+            text = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", page)))
+            why = re.search(r"((?:The|You|Please|File|Invalid|Error)[^.]{5,160}\.)", text)
+            raise UploadError("Soundgasm didn't take the upload" + (f": {why.group(1)}" if why else "."))
+        return self.find(title, before, url)
+
+    def sounds(self):
+        """Links to this account's sounds, newest first."""
+        _, page = self._get(f"/u/{urllib.parse.quote(self.user)}")
+        pre = f"/u/{self.user}/"
+        out = []
+        for h in re.findall(r"""href\s*=\s*["']([^"']+)["']""", page):
+            p = urllib.parse.urlparse(urllib.parse.urljoin(self.base + "/", h)).path
+            if p.startswith(pre) and len(p) > len(pre) and p not in out:
+                out.append(p)
+        return out
+
+    def find(self, title, before, landed):
+        """The new sound's page: where the upload landed, else the new link on the profile."""
+        p = urllib.parse.urlparse(landed).path
+        if p.startswith(f"/u/{self.user}/") and p not in before:
+            return self.base + p
+        for _ in range(3):
+            new = [s for s in self.sounds() if s not in before]
+            if new:
+                return self.base + new[0]
+            time.sleep(2)
+        raise UploadError("The upload went through but Booth couldn't find the new page on your "
+                          "Soundgasm profile; check it there.")
+
+
+def audio_for(project, accept="", artist=None, log=print):
+    """The file to upload: the mastered export (mp3 unless the form only takes m4a)."""
+    from .render import export_master, export_title
+    a = accept.lower()
+    fmt = "m4a" if a and "mp3" not in a and "mpeg" not in a and ("m4a" in a or "mp4" in a) else "mp3"
+    dest = os.path.join(project, "build", "publish", f"{export_title(project)}.{fmt}")
+    src = os.path.join(project, "build", "premix.flac")
+    if not os.path.exists(src):
+        raise SystemExit("no mix yet: run Build & Master first")
+    if not os.path.exists(dest) or os.path.getmtime(dest) < os.path.getmtime(src):
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        export_master(project, dest, artist=artist, log=log)
+    return dest

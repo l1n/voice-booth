@@ -98,6 +98,25 @@ The standalone app keeps your projects in its library, inside its sandbox contai
 goes there. Opening a project from somewhere else copies it into the library, and Save As to
 somewhere else saves a copy there.
 
+## Publishing
+
+**File ▸ Publish…** (⇧⌘P) uploads the master to [Soundgasm](https://soundgasm.net) and then
+opens Reddit's submit page for the post. The sheet starts from the script page: the title with
+all its tags, "Script by u/writer", the script's summary and a link to it. On Reddit the title
+gets `[Script Fill]` after the name. Edit any of it; your changes are kept with the project.
+
+- **Soundgasm** has no API, so Booth logs in as you and submits its upload form. Save your login
+  once with **Booth ▸ Soundgasm Login…**. It's kept in your library, readable only by you, and
+  sent only to soundgasm.net. Booth asks before every upload, since an upload goes public on
+  your profile.
+- **Reddit's** API needs Reddit's approval these days, so Booth doesn't post for you. It opens the
+  submit page with the title and the Soundgasm link filled in, and copies the post's body for
+  you to paste. You pick flair and click Post.
+
+Which subreddits a post goes to can follow its title, set in `publish.local.json` in your
+library: `{"subreddits": [{"match": "\\[F4M\\]", "to": ["SomeSub"]}, {"match": ".", "to": ["OtherSub"]}]}`.
+The first rule whose pattern matches the title wins.
+
 ## Sandboxing
 
 Booth decodes audio it downloads (Freesound clips, releases you make mic profiles from) with ffmpeg and
@@ -111,8 +130,9 @@ yours to read or change.
   using Landlock on Linux (kernel 5.19+, or 6.7+ for the network rules) and Seatbelt on macOS.
   Each run can read and write only your library, the models, the temp folder and the paths
   named on its command line. It can also read its own code and the system, but nothing else in
-  your home folder. It gets the web (ports 80 and 443) only when it has to download something
-  (`new` from a URL, `sfx`, `models`, `profile make` from a URL, or a missing model).
+  your home folder. It gets the web (ports 80 and 443) only when it has to download or upload
+  something (`new` from a URL, `sfx`, `models`, `profile make` from a URL, a missing model, or
+  `publish` to Soundgasm).
   `BOOTH_NO_SANDBOX=1` turns this off, and `BOOTH_REQUIRE_SANDBOX=1` makes a missing sandbox
   an error.
 - The Booth.app that `build.sh` makes isn't sandboxed itself (it runs from your checkout and
@@ -138,6 +158,9 @@ clips are used by default, and `build/credits.txt` lists the attributions CC-BY 
 ./booth import-audio <name> <file>
 ./booth profile make NAME <file|url> [--outro auto]
 ./booth profile use <name> NAME [--amount 0..1]
+./booth publish --login                       # save your Soundgasm login
+./booth publish <name>                        # show the post (edit it in <project>/publish.json)
+./booth publish <name> --soundgasm --reddit   # upload (asks first), then open Reddit
 ```
 
 ## Tests
@@ -150,6 +173,7 @@ result/bin/python3 tests/make_synth.py projects/_synth    # synthetic sessions (
 result/bin/python3 -I tests/regression.py projects/_synth
 result/bin/python3 -I tests/edits_test.py projects/_synth
 result/bin/python3 -I tests/sandbox_test.py               # the sandbox holds
+result/bin/python3 -I tests/publish_test.py               # publishing, against a stand-in Soundgasm
 Booth.app/Contents/MacOS/Booth --selftest
 macos/test_bundle.sh dist/Booth.app                        # the standalone app, without Nix
 ```

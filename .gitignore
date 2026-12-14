@@ -9,3 +9,5 @@ profiles/
 macos/.icon-cache/
 sfxroles.local.json
 dist/
+.soundgasm_login
+publish.local.json

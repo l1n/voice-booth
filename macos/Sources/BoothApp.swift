@@ -26,6 +26,7 @@ struct FileCommands: Commands {
     var body: some Commands {
         CommandGroup(after: .appSettings) {
             Button("Freesound API Key…") { model.setFreesoundKey() }
+            Button("Soundgasm Login…") { model.setSoundgasmLogin() }
         }
         CommandGroup(replacing: .newItem) {
             Button("New Project from Script…") { model.showImport = true }
@@ -59,6 +60,8 @@ struct FileCommands: Commands {
                 Button("Export Selected Audio…") { model.exportSelection() }
             }
             .disabled(model.isBusy || !model.hasMix)
+            Button("Publish…") { model.openPublish() }
+                .keyboardShortcut("p", modifiers: [.command, .shift]).disabled(model.isBusy || !model.hasMix)
             Menu("Import") {
                 Button("Script…") { model.showImport = true }
                 Button("Audio…") { model.importAudio() }.keyboardShortcut("i", modifiers: [.command, .shift])
@@ -102,6 +105,10 @@ enum Main {
         if let i = args.firstIndex(of: "--snapshot-editor"), i + 1 < args.count {
             let proj = i + 2 < args.count ? args[i + 2] : nil
             let ok = MainActor.assumeIsolated { Snapshot.runEditor(path: args[i + 1], project: proj) }
+            exit(ok ? 0 : 1)
+        }
+        if let i = args.firstIndex(of: "--snapshot-publish"), i + 2 < args.count {
+            let ok = MainActor.assumeIsolated { Snapshot.runPublish(path: args[i + 1], project: args[i + 2]) }
             exit(ok ? 0 : 1)
         }
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {

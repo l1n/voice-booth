@@ -36,6 +36,8 @@ final class AppModel: ObservableObject {
     @Published var project: String? { didSet { if project != oldValue { noteRecent(); Task { await loadProject() } } } }
     @Published var recentProjects: [String] = UserDefaults.standard.stringArray(forKey: "recentProjects") ?? []
     @Published var showImport = false
+    @Published var showPublish = false
+    @Published var publishDraft: PublishDraft?
     /// A short confirmation shown in the status bar ("Saved", "Exported …").
     @Published var flash: String?
     @Published var doc: ScriptDoc?

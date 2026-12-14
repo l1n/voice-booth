@@ -59,6 +59,7 @@ struct TopBar: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
         .sheet(isPresented: $m.showImport) { ImportSheet() }
+        .sheet(isPresented: $m.showPublish) { PublishSheet() }
     }
 
     @ViewBuilder var statusLabel: some View {

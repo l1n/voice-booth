@@ -1,5 +1,5 @@
 """voice-booth command line. See `booth help`."""
-import argparse, json, os, subprocess, sys
+import argparse, json, os, subprocess, sys, time
 
 from .paths import ROOT, PROJECTS
 
@@ -223,6 +223,103 @@ def cmd_export(a):
     progress.report(1.0)
 
 
+def _clipboard(text):
+    import shutil
+    for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode(), check=True)
+                return True
+            except (OSError, subprocess.CalledProcessError):
+                pass
+    return False
+
+
+def cmd_publish(a):
+    """Upload the master to Soundgasm and open Reddit's submit page (see publish.py)."""
+    from . import progress, publish
+    if a.login:
+        import getpass
+        user = input("Soundgasm username: ").strip()
+        pw = getpass.getpass("Soundgasm password: ")
+        if not user or not pw:
+            raise SystemExit("nothing saved")
+        try:
+            publish.Soundgasm().login(user, pw)
+        except publish.UploadError as e:
+            raise SystemExit(str(e))
+        publish.save_login(user, pw)
+        print(f"saved (only you can read it): {publish.LOGIN_FILE}")
+        return
+    login = publish.load_login()
+    if not a.name and not a.check:
+        raise SystemExit("usage: booth publish NAME [--soundgasm] [--reddit]   (or: booth publish --login)")
+    p = proj_dir(a.name) if a.name else None
+    d = publish.draft(p) if p else None
+    r = publish.rendered(d) if d else None
+    if a.json:
+        print(json.dumps(dict(d, rendered=r, reddit_urls=publish.reddit_submit_urls(d),
+                              logged_in_as=login and login["username"]), ensure_ascii=False))
+        return
+    if (a.check or a.soundgasm) and not login:
+        raise SystemExit("no Soundgasm login saved yet: booth publish --login")
+    if a.check:
+        # log in and read the upload form; nothing is uploaded
+        s = publish.Soundgasm()
+        try:
+            plan = publish.upload_plan(s.login(login["username"], login["password"]))
+        except publish.UploadError as e:
+            raise SystemExit(str(e))
+        print(f"logged in as {login['username']}; upload form posts to {plan['action'] or '/upload'}")
+        print(f"  file -> {plan['file']} (accepts {plan['accept'] or 'anything'})")
+        print(f"  title -> {plan['title']} (max {plan['title_max'] or '?'}), "
+              f"description -> {plan['description']} (max {plan['description_max'] or '?'})")
+        print(f"  also sends: {', '.join(n for n, _ in plan['fixed']) or 'nothing else'}")
+        if r:
+            print(f"  this title is {len(r['title'])} characters, the description {len(r['description'])}")
+        return
+    if a.soundgasm:
+        if d.get("soundgasm_url") and not a.again:
+            raise SystemExit(f"already on Soundgasm: {d['soundgasm_url']}  (--again uploads another copy)")
+        print(f"Title:\n  {r['title']}\nDescription:\n  " + r["description"].replace("\n", "\n  "))
+        if not a.yes and input("Upload to Soundgasm now? It goes public on your profile. [y/N] ").strip().lower() != "y":
+            raise SystemExit("not uploaded")
+        progress.plan(["Preparing audio", "Uploading to Soundgasm"])
+        progress.stage("Preparing audio", "logging in")
+        s = publish.Soundgasm()
+        try:
+            page = s.login(login["username"], login["password"])
+            plan = publish.upload_plan(page)
+            path = publish.audio_for(p, plan["accept"], artist=login["username"])
+            progress.stage("Uploading to Soundgasm", os.path.basename(path))
+            url = s.upload(path, r["title"], r["description"], upload_page=page, on_progress=progress.report)
+        except publish.UploadError as e:
+            raise SystemExit(str(e))
+        d.update(soundgasm_url=url, uploaded=time.strftime("%Y-%m-%d %H:%M:%S"), file=os.path.basename(path))
+        publish.save(p, d)
+        print(f"on Soundgasm: {url}")
+    if a.reddit:
+        d = publish.draft(p)
+        urls = publish.reddit_submit_urls(d)
+        if not urls:
+            raise SystemExit("upload to Soundgasm first: booth publish NAME --soundgasm")
+        body = publish.rendered(d)["body"]
+        print(("The post's body is on the clipboard; paste it into the post." if _clipboard(body)
+               else "Paste this as the post's body:\n\n" + body + "\n"))
+        for u in urls:
+            print(u)
+            if not a.no_open:
+                opener = "open" if sys.platform == "darwin" else "xdg-open"
+                subprocess.run([opener, u], check=False)
+    if not (a.soundgasm or a.reddit):
+        state = f"on Soundgasm: {d['soundgasm_url']}" if d.get("soundgasm_url") else "not uploaded yet"
+        print(f"{state}\nSoundgasm login: {login['username'] if login else 'none saved (booth publish --login)'}\n")
+        print(f"Soundgasm title:\n  {r['title']}\n\nDescription:\n  " + r["description"].replace("\n", "\n  "))
+        print(f"\nReddit ({', '.join('r/' + x for x in d['subreddits']) or 'no subreddit set'}):\n  {r['reddit_title']}")
+        print("\nBody:\n  " + r["body"].replace("\n", "\n  "))
+        print(f"\nEdit any of it in {os.path.join(p, 'publish.json')}")
+
+
 def cmd_models(a):
     """Download the whisper models Booth uses (about 640 MB, once)."""
     from . import asr, progress
@@ -339,6 +436,17 @@ def main(argv=None):
     s.add_argument("--t0", type=float, required=True); s.add_argument("--t1", type=float, required=True)
     s.add_argument("--fx", required=True); s.add_argument("--out", required=True)
     s.set_defaults(fn=cmd_fx_preview)
+    s = sub.add_parser("publish", help="upload to Soundgasm, then open Reddit's submit page")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--soundgasm", action="store_true", help="upload the master (asks first)")
+    s.add_argument("--reddit", action="store_true", help="open Reddit's submit page; the body goes on the clipboard")
+    s.add_argument("--login", action="store_true", help="save your Soundgasm login (only you can read it)")
+    s.add_argument("--check", action="store_true", help="log in and read Soundgasm's upload form; uploads nothing")
+    s.add_argument("--yes", action="store_true", help="don't ask before uploading")
+    s.add_argument("--again", action="store_true", help="upload even if this project is already up")
+    s.add_argument("--no-open", action="store_true", help="print Reddit's URL instead of opening it")
+    s.add_argument("--json", action="store_true", help="the draft as JSON (for Booth.app)")
+    s.set_defaults(fn=cmd_publish)
     s = sub.add_parser("all", help="build + sfx + render + review")
     s.add_argument("name"); s.add_argument("--model", default="small.en"); s.add_argument("--token")
     s.add_argument("--allow-nc", action="store_true")
@@ -400,6 +508,7 @@ def _confine(a):
     from .asr_models import ALL_MODELS
     models_missing = any(not os.path.exists(os.path.join(MODELS, f"ggml-{m}.bin")) for m in ALL_MODELS)
     pol.web = (a.cmd in ("models", "sfx")
+               or (a.cmd == "publish" and (a.login or a.check or a.soundgasm))
                or (a.cmd == "new" and _is_url(a.source))
                or (a.cmd == "profile" and a.action == "make" and len(a.args) > 1 and _is_url(a.args[1]))
                or (a.cmd == "all" and not a.no_sfx)

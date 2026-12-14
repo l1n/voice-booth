@@ -133,6 +133,24 @@ enum Snapshot {
         return capture(host, path)
     }
 
+    /// `Booth --snapshot-publish out.png project`: the Publish sheet, for a visual check.
+    @MainActor
+    static func runPublish(path: String, project: String) -> Bool {
+        _ = NSApplication.shared
+        let m = AppModel()
+        m.project = project
+        Task { @MainActor in _ = await m.loadPublishDraft(project) }
+        let deadline = Date().addingTimeInterval(20)
+        while m.publishDraft == nil && m.alert == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+        guard m.publishDraft != nil else { print("no draft: \(m.alert ?? "timed out")"); return false }
+        let host = NSHostingView(rootView: PublishSheet().environmentObject(m))
+        let win = window(host, width: 700, height: 780)
+        defer { win.close() }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        host.layoutSubtreeIfNeeded()
+        return capture(host, path)
+    }
+
     @MainActor
     static func capture(_ v: NSView, _ path: String) -> Bool {
         guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return false }
