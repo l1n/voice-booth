@@ -9,6 +9,11 @@ Reddit's API now needs Reddit's approval, so Booth doesn't post for you. It open
 page with the title and the Soundgasm link filled in, and puts the post's body on the
 clipboard. You choose flair, paste the body, and click Post.
 
+Whysper has no public API either. Booth uses the one its own site does, with your login (File ▸
+Whysper Login… or `booth publish --whysper-login`), kept as `.whysper_login` with its session in
+`.whysper_session`, both readable only by you. It uploads the audio and saves the post as a
+draft; you publish it on Whysper.
+
 The draft (titles, description, body, subreddits) is saved in <project>/publish.json, so edits
 stick. Templates can use {title} {writer} {script_url} {summary} {soundgasm}. Which subreddits a
 post goes to comes from `publish.local.json` in the library:
@@ -203,7 +208,8 @@ def _saved(project):
 def save(project, d):
     keep = {k: d[k] for k in ("title", "description", "reddit_title", "body", "subreddits",
                               "soundgasm_url", "uploaded", "file", "script_offer",
-                              "whysper_title", "whysper_tags", "whysper_body", "whysper_url") if d.get(k) not in (None, "", [])}
+                              "whysper_title", "whysper_tags", "whysper_body", "whysper_url", "whysper_script")
+            if d.get(k) not in (None, "", [])}
     json.dump(keep, open(os.path.join(project, "publish.json"), "w"), indent=1, ensure_ascii=False)
 
 
@@ -231,6 +237,7 @@ def draft(project):
     d["whysper_tags"] = s.get("whysper_tags") or rename_tags(wtags, "whysper")
     d["whysper_body"] = s.get("whysper_body") or WHYSPER_BODY
     d["whysper_url"] = s.get("whysper_url")
+    d["whysper_script"] = s.get("whysper_script")
     return d
 
 
@@ -332,6 +339,12 @@ def whysper_problems(d):
         say(f"Whysper takes at most 100 tags; this has {len(tags)}", True)
     if not any(t.lower() in ("nsfw", "sfw") for t in tags):
         say("Whysper wants an NSFW or SFW tag")
+    flairs = sorted({whysper_tag(t) for t in tags} & set(WHYSPER_FLAIRS))
+    if len(flairs) != 1:
+        say("Whysper wants exactly one of the tags Audio, Script, Mega Collab, Request, General"
+            + (f"; this has {', '.join(flairs)}" if flairs else ""), True)
+    if any(re.search(r"://|www\.", t) for t in tags):
+        say("Whysper's tags can't hold links", True)
     if not any(re.fullmatch(r"[A-Za-z]+4[A-Za-z]+", t) for t in tags):
         say("Whysper wants a gender tag (Speaker4Listener, e.g. F4A)")
     plain = [t for t in tags if not re.fullmatch(r"(?i)[A-Za-z]+4[A-Za-z]+|n?sfw|audio|script fill|\w+:@\S+", t)]
@@ -350,6 +363,310 @@ def whysper_file(project):
     """Where the Whysper upload is exported: AAC 256k, which Whysper plays as uploaded."""
     from .render import export_title
     return os.path.join(project, "build", "publish", f"{export_title(project)}.m4a")
+
+
+class UploadError(Exception):
+    pass
+
+
+# Whysper's own API, as its site uses it: a Sanctum session (a CSRF cookie, then /auth/login), an
+# upload straight to storage at an address the API hands out, then /tracks/upload/process, and a
+# post that names the track. Booth saves the post as a draft, for you to look over and publish.
+
+WHYSPER_API = os.environ.get("BOOTH_WHYSPER_API", "https://api.whysper.me/api").rstrip("/")
+WHYSPER_SITE = os.environ.get("BOOTH_WHYSPER_URL", WHYSPER).rstrip("/")
+WHYSPER_LOGIN_FILE = os.path.join(HOME, ".whysper_login")
+WHYSPER_SESSION_FILE = os.path.join(HOME, ".whysper_session")
+WHYSPER_SINGLE_MAX = 10 * 1024 * 1024        # the site sends bigger files in parts
+VISIBILITIES = ("public", "members", "followers", "private")
+
+
+def load_whysper_login():
+    if not os.path.exists(WHYSPER_LOGIN_FILE):
+        return None
+    d = json.load(open(WHYSPER_LOGIN_FILE))
+    return d if d.get("email") and d.get("password") else None
+
+
+def save_whysper_login(email, password):
+    fd = os.open(WHYSPER_LOGIN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"email": email, "password": password}, f)
+    os.chmod(WHYSPER_LOGIN_FILE, 0o600)
+
+
+class NeedsCode(UploadError):
+    """The account has two-factor sign-in: run again with the code from your authenticator."""
+
+
+def whysper_tag(t):
+    """A tag as Whysper keeps it: lowercase, dashes and underscores as spaces, no punctuation."""
+    import unicodedata
+    t = re.sub(r"[\s_-]+", " ", t.strip().lower())
+    t = "".join(c for c in t if c in "& " or unicodedata.category(c)[0] in "LMN")
+    return re.sub(r" {2,}", " ", t).strip()
+
+
+WHYSPER_FLAIRS = ("audio", "script", "mega collab", "request", "general")
+
+
+def whysper_payload(d, track_id, visibility="public"):
+    """The body of POST /posts for this draft: tags and credits apart, the Soundgasm upload
+    under "Also posted on", saved as a draft."""
+    tags, credits = [], []
+    for t in d["whysper_tags"]:
+        m = re.match(r"(?i)\s*(voice|script|edit)\s*:(.*)$", t)
+        if m:
+            name = re.sub(r"(?i)^(?:@|u/)+", "", " ".join(m.group(2).split())).strip()[:50].strip()
+            if name and {"role": m.group(1).lower(), "name": name} not in credits:
+                credits.append({"role": m.group(1).lower(), "name": name})
+            continue
+        n = whysper_tag(t)[:100]
+        if n and n not in tags:
+            tags.append(n)
+    body = rendered(d)["whysper_body"].strip()
+    links = [{"url": d["soundgasm_url"], "name": None}] if d.get("soundgasm_url") else []
+    return {"title": d["whysper_title"].strip(), "body": body or None, "links": links,
+            "track_ids": [track_id], "tags": tags[:100], "credits": credits,
+            "visibility": visibility if visibility in VISIBILITIES else "public", "draft": True}
+
+
+def whysper_post_url(post, site=None):
+    """The post's page (its editor, for a draft), the way Whysper's site links it."""
+    site = site or WHYSPER_SITE
+    if post.get("url"):
+        u = post["url"] if post["url"].startswith("http") else site + post["url"]
+    else:
+        slug = (post.get("slug") or "")[:50].rstrip("-")
+        u = f"{site}/p/{slug}-{post['id']}" if slug else f"{site}/p/{post['id']}"
+    return u + ("?edit=1" if post.get("draft") and not post.get("scheduled_at") and "edit=" not in u else "")
+
+
+class _Part:
+    """A file, or a slice of one, read from disk for a PUT, reporting progress as it goes."""
+
+    def __init__(self, path, start, size, on_read=None):
+        self.fh = open(path, "rb")
+        self.fh.seek(start)
+        self.left, self.on_read = size, on_read
+
+    def read(self, n=-1):
+        n = self.left if n is None or n < 0 else min(n, self.left)
+        chunk = self.fh.read(n) if n > 0 else b""
+        self.left -= len(chunk)
+        if chunk and self.on_read:
+            self.on_read(len(chunk))
+        if not chunk:
+            self.fh.close()
+        return chunk
+
+
+class Whysper:
+    """A signed-in session on Whysper's API (or a stand-in at BOOTH_WHYSPER_API, for tests). The
+    session is kept in your library, readable only by you, so a two-factor code is needed only
+    when Whysper asks you to sign in again."""
+
+    def __init__(self, api=None, site=None, log=None, keep=True):
+        self.api, self.site = (api or WHYSPER_API), (site or WHYSPER_SITE)
+        self.jar = http.cookiejar.LWPCookieJar(WHYSPER_SESSION_FILE)
+        if keep and os.path.exists(WHYSPER_SESSION_FILE):
+            try:
+                self.jar.load(ignore_discard=True, ignore_expires=False)
+            except (OSError, http.cookiejar.LoadError):
+                pass
+        self.keep = keep
+        self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.user = None
+        self.log = log or (lambda msg: None)
+
+    def _xsrf(self):
+        c = next((c for c in self.jar if c.name == "XSRF-TOKEN"), None)
+        return urllib.parse.unquote(c.value) if c else None
+
+    def call(self, method, path, body=None, params=None, timeout=60, _retry=True):
+        url = self.api + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        h = {"User-Agent": UA, "Accept": "application/json", "Origin": self.site, "Referer": self.site + "/"}
+        data = None
+        if body is not None:
+            data, h["Content-Type"] = json.dumps(body).encode(), "application/json"
+        if method != "GET" and path != "/sanctum/csrf-cookie":
+            if not self._xsrf():
+                self.call("GET", "/sanctum/csrf-cookie")
+            h["X-XSRF-TOKEN"] = self._xsrf() or ""
+        try:
+            r = self.op.open(urllib.request.Request(url, data=data, method=method, headers=h), timeout=timeout)
+            text = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")
+            try:
+                info = json.loads(raw)
+            except ValueError:
+                info = {}
+            if e.code == 419 and _retry:          # the CSRF token ran out: get a fresh one, once
+                self.call("GET", "/sanctum/csrf-cookie")
+                return self.call(method, path, body, params, timeout, _retry=False)
+            errs = info.get("errors") or {}
+            msg = "; ".join(v[0] if isinstance(v, list) and v else str(v) for v in errs.values()) \
+                or info.get("message") or info.get("code") or e.reason
+            err = UploadError(f"Whysper answered {e.code}: {msg}")
+            err.status, err.data = e.code, info
+            raise err
+        except (urllib.error.URLError, OSError) as e:
+            raise UploadError(f"Couldn't reach Whysper: {getattr(e, 'reason', e)}")
+        if self.keep:
+            self._save()
+        return json.loads(text) if text.strip() else {}
+
+    def _save(self):
+        fd = os.open(WHYSPER_SESSION_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
+        self.jar.save(ignore_discard=True, ignore_expires=False)
+        os.chmod(WHYSPER_SESSION_FILE, 0o600)
+
+    def me(self):
+        """Who's signed in, or None."""
+        try:
+            r = self.call("GET", "/me")
+        except UploadError as e:
+            if getattr(e, "status", None) in (401, 419):
+                return None
+            raise
+        self.user = r.get("user", r) if isinstance(r, dict) else None
+        return self.user
+
+    def login(self, email, password, code=None):
+        self.call("GET", "/sanctum/csrf-cookie")
+        try:
+            r = self.call("POST", "/auth/login", {"email": email, "password": password})
+        except UploadError as e:
+            if getattr(e, "status", None) == 422:
+                raise UploadError("Whysper didn't accept that email and password.")
+            raise
+        if r.get("temp_2fa_token"):
+            if not code:
+                raise NeedsCode("Your Whysper account asks for a two-factor code: run again with the code "
+                                "from your authenticator app.")
+            self.call("POST", "/auth/2fa/verify", {"temp_2fa_token": r["temp_2fa_token"],
+                                                   "code": str(code).strip(), "is_recovery": False})
+        if not self.me():
+            raise UploadError("Whysper signed you in, then didn't know who you were.")
+        self.log(f"signed in to Whysper as {self.name()}")
+        return self.user
+
+    def ensure(self, login, code=None):
+        """Use the kept session, or sign in again with the saved login."""
+        if self.me():
+            return self.user
+        if not login:
+            raise UploadError("no Whysper login saved: booth publish --whysper-login")
+        return self.login(login["email"], login["password"], code)
+
+    def name(self):
+        u = self.user or {}
+        return u.get("username") or u.get("name") or u.get("email") or "you"
+
+    def default_visibility(self):
+        v = ((self.user or {}).get("settings") or {}).get("post_defaults_visibility")
+        return v if v in VISIBILITIES else "public"
+
+    def _put(self, url, path, start, size, on_read=None):
+        """PUT bytes to a storage address the API handed out. Nothing of yours but the audio goes
+        there: no cookies, no login."""
+        rq = urllib.request.Request(url, data=_Part(path, start, size, on_read), method="PUT",
+                                    headers={"Content-Type": "application/octet-stream",
+                                             "Content-Length": str(size)})
+        for attempt in range(4):
+            try:
+                urllib.request.urlopen(rq, timeout=120 + size // 32768).read()
+                return
+            except urllib.error.HTTPError as e:
+                if e.code not in (500, 502, 503, 504) or attempt == 3:
+                    raise UploadError(f"Whysper's storage answered {e.code} {e.reason}.")
+            except (urllib.error.URLError, OSError) as e:
+                if attempt == 3:
+                    raise UploadError(f"Couldn't reach Whysper's storage: {getattr(e, 'reason', e)}")
+            time.sleep(2 ** attempt)
+            rq = urllib.request.Request(url, data=_Part(path, start, size, on_read), method="PUT",
+                                        headers={"Content-Type": "application/octet-stream",
+                                                 "Content-Length": str(size)})
+
+    def upload(self, path, on_progress=None):
+        """Send the file to storage; returns its key."""
+        size, sent = os.path.getsize(path), [0]
+
+        def read(n):
+            sent[0] += n
+            if on_progress:
+                on_progress(min(1.0, sent[0] / max(1, size)))
+        if size <= WHYSPER_SINGLE_MAX:
+            r = self.call("GET", "/tracks/upload/url")
+            self._put(r["url"], path, 0, size, read)
+            return r["key"]
+        r = self.call("POST", "/tracks/upload/multipart", {"size": size})
+        try:
+            ps = int(r["part_size"])
+            for i, u in enumerate(r["part_urls"]):
+                self._put(u, path, i * ps, max(0, min(ps, size - i * ps)), read)
+            self.call("POST", "/tracks/upload/multipart/complete", {"key": r["key"], "upload_id": r["upload_id"]})
+        except UploadError:
+            try:
+                self.call("POST", "/tracks/upload/multipart/abort", {"key": r["key"], "upload_id": r["upload_id"]})
+            except UploadError:
+                pass
+            raise
+        return r["key"]
+
+    def process(self, key, title, wait=1800, poll=5, on_phase=None):
+        """Ask Whysper to make a track of the upload, and wait until it has; returns the track."""
+        self.call("POST", "/tracks/upload/process", {"key": key, "title": title[:100]}, timeout=60)
+        end, last = time.time() + wait, None
+        while True:
+            r = self.call("GET", "/tracks/upload/status", params={"key": key})
+            if r.get("status") == "processed" and r.get("track"):
+                return r["track"]
+            if r.get("status") == "failed":
+                raise UploadError("Whysper couldn't use the file" + (f" ({r['code']})" if r.get("code") else "") + ".")
+            if r.get("phase") != last and on_phase:
+                on_phase(r.get("phase"))
+            last = r.get("phase")
+            if time.time() > end:
+                raise UploadError(f"Whysper was still processing the file after {wait // 60} minutes; "
+                                  "it'll be in your tracks on Whysper when it's done.")
+            time.sleep(poll)
+
+    def draft(self, payload):
+        """Save the post as a draft; returns Whysper's post."""
+        return self.call("POST", "/posts", payload, timeout=60)["post"]
+
+    def find_script(self, user_id, title, pages=25):
+        """The writer's own post of the script on Whysper (published, flaired Script), matched by
+        name: a fill's title often adds to the script's, like "(Long Version) Name"."""
+        def key(t):
+            return re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()
+        want, cur = key(title), None
+        for _ in range(pages):
+            r = self.call("GET", f"/users/{user_id}/posts", params={"cursor": cur} if cur else None)
+            for p in r.get("posts", []):
+                k = key(p.get("title") or "")
+                if (k and (k in want or want in k) and "script" in (p.get("tags") or [])
+                        and not p.get("draft") and not p.get("private")):
+                    return p
+            cur = r.get("next_cursor")
+            if not cur:
+                return None
+        return None
+
+    def link_script(self, post):
+        """Link a fill to its script on Whysper, through the writer its Script credit names;
+        returns the script's post, or None if the writer isn't on Whysper or hasn't posted it."""
+        for c in post.get("credits") or []:
+            uid = (c.get("user") or {}).get("id")
+            if c.get("role") == "script" and uid:
+                sc = self.find_script(uid, post.get("title") or "")
+                if sc:
+                    self.call("PATCH", f"/posts/{post['id']}", {"script_id": sc["id"]})
+                    return sc
+        return None
 
 
 def offer_search_url(d):
@@ -477,6 +794,8 @@ def upload_plan(page):
             plan["description_max"] = int(x["maxlength"]) if x.get("maxlength", "").isdigit() else None
         elif t == "select":
             plan["fixed"].append((name, x.get("value") or ""))
+        elif t == "checkbox" and re.search(r"private|unlisted", name, re.I):
+            plan["private"] = (name, x.get("value", "on"))      # sent only for a private upload
         elif t in ("checkbox", "radio"):
             if "required" in x:
                 unknown.append(f"{name} ({t}, required)")
@@ -490,10 +809,6 @@ def upload_plan(page):
         raise UploadError("Soundgasm's upload form asks for things Booth doesn't fill in: "
                           + ", ".join(unknown) + ". Upload this one by hand, and tell Booth's maintainer.")
     return plan
-
-
-class UploadError(Exception):
-    pass
 
 
 class _Body:
@@ -582,7 +897,7 @@ class Soundgasm:
         self.log(f"logged in as {username}")
         return page
 
-    def upload(self, path, title, description, upload_page=None, on_progress=None):
+    def upload(self, path, title, description, upload_page=None, on_progress=None, private=False):
         """Send the file. Soundgasm takes a few minutes to process an upload before it shows up on
         your profile, so this returns as soon as Soundgasm has taken it (where it sent us next);
         find() waits for the page. Raises UploadError if Soundgasm turned it down."""
@@ -598,6 +913,10 @@ class Soundgasm:
             raise UploadError(f"The description is {len(description)} characters; "
                               f"Soundgasm takes at most {plan['description_max']}.")
         fields = list(plan["fixed"]) + [(plan["title"], title)]
+        if private:
+            if not plan.get("private"):
+                raise UploadError("Soundgasm's upload form has no private box, so Booth didn't upload it.")
+            fields.append(plan["private"])
         if plan["description"]:
             fields.append((plan["description"], description))
         ext = os.path.splitext(path)[1].lower()

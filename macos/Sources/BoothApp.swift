@@ -27,6 +27,7 @@ struct FileCommands: Commands {
         CommandGroup(after: .appSettings) {
             Button("Freesound API Key…") { model.setFreesoundKey() }
             Button("Soundgasm Login…") { model.setSoundgasmLogin() }
+            Button("Whysper Login…") { model.setWhysperLogin() }
         }
         CommandGroup(replacing: .newItem) {
             Button("New Project from Script…") { model.showImport = true }

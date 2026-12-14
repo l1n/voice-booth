@@ -263,6 +263,31 @@ def cmd_publish(a):
         publish.save_login(user, pw)
         print(f"saved (only you can read it): {publish.LOGIN_FILE}")
         return
+    if a.whysper_login:
+        import getpass
+        email = input("Whysper email: ").strip()
+        pw = getpass.getpass("Whysper password: ")
+        if not email or not pw:
+            raise SystemExit("nothing saved")
+        w = publish.Whysper()
+        try:
+            try:
+                w.login(email, pw, a.code)
+            except publish.NeedsCode:
+                w.login(email, pw, input("Two-factor code from your authenticator app: ").strip())
+        except publish.UploadError as e:
+            raise SystemExit(str(e))
+        publish.save_whysper_login(email, pw)
+        print(f"signed in as {w.name()}; saved (only you can read it): {publish.WHYSPER_LOGIN_FILE}")
+        return
+    if a.whysper_check:
+        w = publish.Whysper()
+        try:
+            w.ensure(publish.load_whysper_login(), a.code)
+        except publish.UploadError as e:
+            raise SystemExit(str(e))
+        print(f"signed in to Whysper as {w.name()}; new posts default to {w.default_visibility()}")
+        return
     login = publish.load_login()
     if not a.name and not a.check:
         raise SystemExit("usage: booth publish NAME [--soundgasm] [--reddit]   (or: booth publish --login)")
@@ -274,7 +299,8 @@ def cmd_publish(a):
                               offer_search=publish.offer_search_url(d),
                               whysper_problems=publish.whysper_problems(d),
                               whysper_file=publish.whysper_file(p) if os.path.exists(publish.whysper_file(p)) else None,
-                              logged_in_as=login and login["username"]), ensure_ascii=False))
+                              logged_in_as=login and login["username"],
+                              whysper_login=bool(publish.load_whysper_login())), ensure_ascii=False))
         return
     if (a.check or a.soundgasm or a.find) and not login:
         raise SystemExit("no Soundgasm login saved yet: booth publish --login")
@@ -308,6 +334,56 @@ def cmd_publish(a):
         d["whysper_url"] = a.whysper_url or None
         publish.save(p, d)
         print(f"on Whysper: {a.whysper_url or 'none'}")
+        return
+    if a.whysper_draft:
+        # upload the audio and save the post as a draft on Whysper, for you to look over and publish
+        if d.get("whysper_url") and not a.again:
+            raise SystemExit(f"already on Whysper: {d['whysper_url']}\n(run again with --again to make another)")
+        bad = [x["message"] for x in publish.whysper_problems(d) if x["blocking"]]
+        if bad:
+            raise SystemExit("not sending it to Whysper yet:\n  " + "\n  ".join(bad))
+        for x in publish.whysper_problems(d):
+            print("warning: " + x["message"])
+        if not a.yes and input("Upload to Whysper and save the post there as a draft? [y/N] ").strip().lower() != "y":
+            raise SystemExit("not uploaded")
+        progress.plan(["Preparing audio", "Uploading to Whysper", "Waiting for Whysper", "Saving the draft"])
+        progress.stage("Preparing audio", "AAC 256k, which Whysper plays as uploaded")
+        w = publish.Whysper(log=log)
+        try:
+            w.ensure(publish.load_whysper_login(), a.code)
+            path = publish.audio_for(p, artist=login and login["username"], fmt="m4a", log=log)
+            log(f"whysper: uploading {os.path.basename(path)} ({os.path.getsize(path)} bytes) as {w.name()}")
+            progress.stage("Uploading to Whysper", os.path.basename(path))
+            key = w.upload(path, on_progress=progress.report)
+            progress.stage("Waiting for Whysper", "it analyzes and stores the audio")
+            track = w.process(key, d["whysper_title"],
+                              on_phase=lambda ph: progress.stage("Waiting for Whysper", ph or ""))
+            log(f"whysper: track {track.get('id')} ready")
+            progress.stage("Saving the draft", "")
+            post = w.draft(publish.whysper_payload(d, track["id"], w.default_visibility()))
+        except publish.UploadError as e:
+            log(f"whysper: {e}")
+            raise SystemExit(str(e))
+        url = publish.whysper_post_url(post, w.site)
+        d["whysper_url"] = url
+        publish.save(p, d)
+        log(f"whysper: draft saved: {url}")
+        print(f"Saved as a draft on Whysper: {url}")
+        try:
+            sc = w.link_script(post)
+        except publish.UploadError as e:
+            sc = None
+            log(f"whysper: couldn't look for the script: {e}")
+        if sc:
+            d["whysper_script"] = publish.whysper_post_url(sc, w.site)
+            publish.save(p, d)
+            log(f"whysper: linked the script: {d['whysper_script']}")
+            print(f"Linked the writer's script on Whysper: {d['whysper_script']}")
+        else:
+            print("The writer's script isn't on Whysper under that name: link it in the draft if it's there.")
+        print("Look it over there (tags, visibility), then publish it.")
+        if not a.no_open:
+            subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", url], check=False)
         return
     if a.whysper:
         # Whysper has no public API: export the file, lay out the post, and open its upload page
@@ -547,6 +623,11 @@ def main(argv=None):
     s.add_argument("--find-offer", action="store_true", help="open Reddit's search for the writer's script offer")
     s.add_argument("--whysper", action="store_true", help="export the audio for Whysper, lay out its post, open its upload page")
     s.add_argument("--whysper-url", metavar="URL", help="note the Whysper post's link once it's up")
+    s.add_argument("--whysper-login", action="store_true", help="save your Whysper login (asks for it)")
+    s.add_argument("--whysper-check", action="store_true", help="check that Booth can sign in to Whysper")
+    s.add_argument("--whysper-draft", action="store_true",
+                   help="upload to Whysper and save the post there as a draft (asks first)")
+    s.add_argument("--code", metavar="CODE", help="a two-factor code, if Whysper asks for one")
     s.add_argument("--wait", type=float, default=None,
                    help="seconds to wait for Soundgasm to process an upload (default 300 after an upload, 0 for --find)")
     s.add_argument("--no-open", action="store_true", help="print Reddit's URL instead of opening it")
@@ -613,7 +694,8 @@ def _confine(a):
     from .asr_models import ALL_MODELS
     models_missing = any(not os.path.exists(os.path.join(MODELS, f"ggml-{m}.bin")) for m in ALL_MODELS)
     pol.web = (a.cmd in ("models", "sfx")
-               or (a.cmd == "publish" and (a.login or a.check or a.soundgasm or a.find))
+               or (a.cmd == "publish" and (a.login or a.check or a.soundgasm or a.find
+                                           or a.whysper_login or a.whysper_check or a.whysper_draft))
                or (a.cmd == "new" and _is_url(a.source))
                or (a.cmd == "profile" and a.action == "make" and len(a.args) > 1 and _is_url(a.args[1]))
                or (a.cmd == "all" and not a.no_sfx)

@@ -116,6 +116,165 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 BASE = f"http://127.0.0.1:{srv.server_address[1]}"
 os.environ["BOOTH_SOUNDGASM_URL"] = BASE
+
+W_EMAIL, W_PASSWORD, W_CODE = "voice@example.com", "battery staple", "246810"
+
+
+class FakeWhysper(http.server.BaseHTTPRequestHandler):
+    """Whysper's API as its site uses it, and the storage it hands out addresses for."""
+    sessions, stored, parts, tracks, posts, seen = {}, {}, {}, {}, [], []
+    two_factor = False
+    status_polls = 1           # "processing" this many times before "processed"
+
+    def log_message(self, *a):
+        pass
+
+    def _cookies(self):
+        return dict(re.findall(r"([\w-]+)=([^;]*)", self.headers.get("Cookie", "")))
+
+    def _send(self, code, obj=None, cookies=()):
+        self.send_response(code)
+        for c in cookies:
+            self.send_header("Set-Cookie", c + "; Path=/")
+        data = json.dumps(obj).encode() if obj is not None else b""
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+    def _session(self):
+        return self.sessions.get(self._cookies().get("whysper_session"))
+
+    def _guard(self):
+        """What Sanctum checks: the site's Origin, and the XSRF header matching its cookie."""
+        s = self._session()
+        if self.headers.get("Origin") != WSITE:
+            return self._send(403, {"message": "bad origin"}) or None
+        if not s or urllib.parse.unquote(self._cookies().get("XSRF-TOKEN", "")) != self.headers.get("X-XSRF-TOKEN") \
+                or self.headers.get("X-XSRF-TOKEN") != s["xsrf"]:
+            return self._send(419, {"message": "CSRF token mismatch."}) or None
+        return s
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = dict(urllib.parse.parse_qsl(u.query))
+        self.seen.append(("GET", u.path, self.headers.get("Cookie", "")))
+        if u.path == "/api/sanctum/csrf-cookie":
+            sid = self._cookies().get("whysper_session") if self._session() else secrets.token_hex(8)
+            s = self.sessions.setdefault(sid, {"user": None})
+            s["xsrf"] = secrets.token_hex(8) + "=/="
+            return self._send(204, None, [f"XSRF-TOKEN={urllib.parse.quote(s['xsrf'])}", f"whysper_session={sid}"])
+        s = self._session()
+        if u.path == "/api/me":
+            if not s or not s.get("user"):
+                return self._send(401, {"message": "Unauthenticated."})
+            return self._send(200, {"user": {"username": "testvoice", "settings": {"post_defaults_visibility": "members"}}})
+        if not s or not s.get("user"):
+            return self._send(401, {"message": "Unauthenticated."})
+        if u.path == "/api/users/usrSomewriter/posts":
+            # the writer's posts, two pages: a fill of someone else's, then the script itself
+            if q.get("cursor") != "page2":
+                return self._send(200, {"posts": [{"id": "OtherPost123", "title": "Garden Party", "tags": ["audio", "f4f"]}],
+                                        "next_cursor": "page2"})
+            return self._send(200, {"posts": [{"id": "ScRiPtPoSt12", "slug": "garden-party", "title": "Garden Party",
+                                               "tags": ["script", "f4f"], "draft": False}], "next_cursor": None})
+        if u.path == "/api/tracks/upload/url":
+            key = "single-" + secrets.token_hex(4)
+            return self._send(200, {"key": key, "url": f"{WAPI_HOST}/storage/{key}?sig=1"})
+        if u.path == "/api/tracks/upload/status":
+            k = q["key"]
+            tr = self.tracks.get(k)
+            if not tr:
+                return self._send(404, {"message": "no such upload"})
+            tr["polls"] += 1
+            if tr["polls"] <= self.status_polls:
+                return self._send(200, {"status": "processing", "phase": "encoding"})
+            return self._send(200, {"status": "processed", "track": {"id": tr["id"], "title": tr["title"]}})
+        self._send(404, {"message": "not found"})
+
+    def do_PUT(self):
+        u = urllib.parse.urlparse(self.path)
+        self.seen.append(("PUT", u.path, self.headers.get("Cookie", "")))
+        m = re.match(r"/storage/([\w-]+)(?:/part/(\d+))?$", u.path)
+        if not m:
+            return self._send(404, {"message": "not found"})
+        data = self._body()
+        if m.group(2):
+            self.parts.setdefault(m.group(1), {})[int(m.group(2))] = data
+        else:
+            self.stored[m.group(1)] = data
+        self._send(200, None)
+
+    patches = []
+
+    def do_PATCH(self):
+        u = urllib.parse.urlparse(self.path)
+        raw = self._body()
+        s = self._guard()
+        if not s:
+            return
+        if not s.get("user"):
+            return self._send(401, {"message": "Unauthenticated."})
+        self.patches.append((u.path, json.loads(raw or b"{}")))
+        self._send(200, {"post": {"id": u.path.rsplit("/", 1)[-1], "draft": True}})
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        self.seen.append(("POST", u.path, self.headers.get("Cookie", "")))
+        raw = self._body()
+        s = self._guard()
+        if not s:
+            return
+        body = json.loads(raw or b"{}")
+        if u.path == "/api/auth/login":
+            if body.get("email") != W_EMAIL or body.get("password") != W_PASSWORD:
+                return self._send(422, {"message": "These credentials do not match our records.",
+                                        "errors": {"email": ["These credentials do not match our records."]}})
+            if self.two_factor:
+                s["pending"] = "tmp-" + secrets.token_hex(4)
+                return self._send(200, {"temp_2fa_token": s["pending"]})
+            s["user"] = W_EMAIL
+            return self._send(204)
+        if u.path == "/api/auth/2fa/verify":
+            if body.get("temp_2fa_token") != s.get("pending") or body.get("code") != W_CODE:
+                return self._send(400, {"code": "code_invalid"})
+            s["user"] = W_EMAIL
+            return self._send(204)
+        if not s.get("user"):
+            return self._send(401, {"message": "Unauthenticated."})
+        if u.path == "/api/tracks/upload/multipart":
+            key, ps = "multi-" + secrets.token_hex(4), 4096
+            n = -(-int(body["size"]) // ps)
+            return self._send(200, {"key": key, "upload_id": "up1", "part_size": ps,
+                                    "part_urls": [f"{WAPI_HOST}/storage/{key}/part/{i + 1}?sig=1" for i in range(n)]})
+        if u.path == "/api/tracks/upload/multipart/complete":
+            ps = self.parts.get(body["key"], {})
+            self.stored[body["key"]] = b"".join(ps[i] for i in sorted(ps))
+            return self._send(200, {})
+        if u.path == "/api/tracks/upload/process":
+            if body["key"] not in self.stored:
+                return self._send(422, {"message": "invalid_upload_key"})
+            self.tracks[body["key"]] = {"id": "trk" + secrets.token_hex(4), "title": body["title"], "polls": 0}
+            return self._send(202, {})
+        if u.path == "/api/posts":
+            self.posts.append(body)
+            credits = [dict(c, user={"id": "usrSomewriter", "username": c["name"]}) if c["name"] == "somewriter" else c
+                       for c in body.get("credits", [])]
+            return self._send(201, {"post": {"id": "AbCdEfGhIjKl", "slug": "garden-party", "title": body["title"],
+                                             "draft": bool(body.get("draft")), "credits": credits}})
+        self._send(404, {"message": "not found"})
+
+
+wsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeWhysper)
+threading.Thread(target=wsrv.serve_forever, daemon=True).start()
+WAPI_HOST = f"http://127.0.0.1:{wsrv.server_address[1]}"
+WSITE = "https://whysper.example"
+os.environ["BOOTH_WHYSPER_API"] = WAPI_HOST + "/api"
+os.environ["BOOTH_WHYSPER_URL"] = WSITE
 from booth import cli, publish  # noqa: E402
 
 # a project as `booth new` leaves it
@@ -237,7 +396,8 @@ pj = os.path.join(proj2, "publish.json")
 def run(**kw):
     a = dict(name="demo2", soundgasm=False, find=False, again=False, yes=True, wait=5, reddit=False,
              login=False, check=False, json=False, no_open=True, offer=None, find_offer=False,
-             whysper=False, whysper_url=None)
+             whysper=False, whysper_url=None, whysper_login=False, whysper_check=False,
+             whysper_draft=False, code=None)
     a.update(kw)
     out = io.StringIO()
     try:
@@ -369,6 +529,80 @@ checks["--offer takes only a Reddit post's link"] = code == 1 and "isn't a Reddi
 logf = open(os.path.join(proj2, "build", "publish", "publish.log")).read()
 checks["what happened is logged, without the password"] = "took the upload" in logf and PASSWORD not in logf
 
+
+# a private upload ticks Soundgasm's private box; an ordinary one never does
+Fake.form_extra, Fake.reject, Fake.silent = "<input type='checkbox' name='private' value='1' />", False, False
+sg = publish.Soundgasm()
+sg.login(USER, PASSWORD)
+sg.upload(audio, "Private Proof", "")
+plain = dict(Fake.received[-1])
+sg.upload(audio, "Private Proof Two", "", private=True)
+priv = dict(Fake.received[-1])
+checks["a private upload ticks Soundgasm's private box, and only then"] = priv.get("private") == "1" and "private" not in plain
+Fake.form_extra = ""
+try:
+    sg.upload(audio, "No Box", "", private=True)
+    checks["a private upload refuses a form without the private box"] = False
+except publish.UploadError as e:
+    checks["a private upload refuses a form without the private box"] = "no private box" in str(e)
+
+# Whysper's API: sign in (with two-factor), upload in one go or in parts, wait, save a draft
+code, out = run(name=None, whysper_check=True)
+checks["Whysper: no login saved is said plainly"] = code == 1 and "no Whysper login" in out
+publish.save_whysper_login(W_EMAIL, "wrong")
+code, out = run(name=None, whysper_check=True)
+checks["Whysper: a wrong password is said plainly"] = code == 1 and "didn't accept that email" in out
+publish.save_whysper_login(W_EMAIL, W_PASSWORD)
+checks["Whysper: the saved login is readable only by you"] = os.stat(publish.WHYSPER_LOGIN_FILE).st_mode & 0o077 == 0
+FakeWhysper.two_factor = True
+code, out = run(name=None, whysper_check=True)
+checks["Whysper: two-factor sign-in asks for the code"] = code == 1 and "two-factor code" in out
+code, out = run(name=None, whysper_check=True, code=W_CODE)
+checks["Whysper: signs in with the code, and knows the default visibility"] = code == 0 and "testvoice" in out and "members" in out
+code, out = run(name=None, whysper_check=True)
+checks["Whysper: the kept session needs no code the next time"] = code == 0 and "testvoice" in out
+checks["Whysper: the kept session is readable only by you"] = os.stat(publish.WHYSPER_SESSION_FILE).st_mode & 0o077 == 0
+# a draft, in parts (the stand-in's parts are 4 KB)
+publish.WHYSPER_SINGLE_MAX = 1000
+d4 = publish.draft(proj4)
+d4["whysper_tags"] = ["F4F", "NSFW", "Audio", "Script Fill", "Cozy", "Picnic", "Old-Tag", "Script:@somewriter"]
+d4.pop("whysper_url", None)          # the --whysper-url check above noted one
+publish.save(proj4, d4)
+FakeWhysper.posts.clear()
+code, out = run(name="demo4", whysper_draft=True)
+post = FakeWhysper.posts[-1] if FakeWhysper.posts else {}
+stored = [v for k, v in FakeWhysper.stored.items() if k.startswith("multi-")]
+checks["Whysper: the draft is uploaded in parts, whole"] = code == 0 and stored and stored[-1] == open(audio, "rb").read()
+checks["Whysper: the post is a draft, with the track, tags apart from credits"] = (
+    post.get("draft") is True and len(post.get("track_ids", [])) == 1
+    and post.get("tags") == ["f4f", "nsfw", "audio", "script fill", "cozy", "picnic", "old tag"]
+    and post.get("credits") == [{"role": "script", "name": "somewriter"}])
+checks["Whysper: the post uses your default visibility and links the Soundgasm upload"] = (
+    post.get("visibility") == "members" and post.get("links") == [{"url": f"{BASE}/u/{USER}/garden", "name": None}])
+checks["Whysper: the draft's link is kept"] = publish.draft(proj4).get("whysper_url") == f"{WSITE}/p/garden-party-AbCdEfGhIjKl?edit=1"
+checks["Whysper: the draft links the writer's script on Whysper, found on their second page"] = (
+    ("/api/posts/AbCdEfGhIjKl", {"script_id": "ScRiPtPoSt12"}) in FakeWhysper.patches
+    and publish.draft(proj4).get("whysper_script") == f"{WSITE}/p/garden-party-ScRiPtPoSt12")
+checks["Whysper: your session never goes to storage"] = all(not c for m, p, c in FakeWhysper.seen if p.startswith("/storage/"))
+code, out = run(name="demo4", whysper_draft=True)
+checks["Whysper: won't make a second draft without --again"] = code == 1 and "already on Whysper" in out
+# in one go, after the session ran out
+publish.WHYSPER_SINGLE_MAX = 10 * 1024 * 1024
+FakeWhysper.sessions.clear()
+code, out = run(name="demo4", whysper_draft=True, again=True, code=W_CODE)
+checks["Whysper: a small file goes in one go, signing in again when the session ran out"] = (
+    code == 0 and any(k.startswith("single-") for k in FakeWhysper.stored) and len(FakeWhysper.posts) == 2)
+FakeWhysper.posts.clear()
+d4["whysper_tags"] = ["F4F", "NSFW", "Audio", "Request", "Cozy", "Picnic", "Old Tag"]
+publish.save(proj4, d4)
+code, out = run(name="demo4", whysper_draft=True, again=True)
+checks["Whysper: a post with two flairs isn't sent"] = code == 1 and "exactly one" in out and not FakeWhysper.posts
+d4["whysper_tags"] = ["F4F", "NSFW", "Audio", "Script Fill", "Cozy", "Picnic", "Old Tag"]
+d4.pop("whysper_url", None)
+publish.save(proj4, d4)
+logw = open(os.path.join(proj4, "build", "publish", "publish.log")).read()
+checks["Whysper: what happened is logged, without the password"] = "draft saved" in logw and W_PASSWORD not in logw
+wsrv.shutdown()
 srv.shutdown()
 checks = {k: bool(v) for k, v in checks.items()}
 for k, ok in checks.items():

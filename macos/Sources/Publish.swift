@@ -24,6 +24,8 @@ struct PublishDraft: Decodable, Equatable {
     var whysper_url: String?
     var whysper_problems: [Problem]?
     var whysper_file: String?
+    var whysper_login: Bool?
+    var whysper_script: String?
     /// What a subreddit's rules (publish.local.json) say about the post; blocking ones stop it.
     struct Problem: Decodable, Equatable, Hashable { var sub: String; var blocking: Bool; var message: String }
 }
@@ -157,6 +159,103 @@ extension AppModel {
                 let why = err.trimmingCharacters(in: .whitespacesAndNewlines)
                 alert = (soundgasmPending ? "Soundgasm took the file, but something went wrong after:\n" : "The upload didn't go through.\n")
                     + why.suffix(400) + "\n\n(Details: build/publish/publish.log in the project.)"
+            }
+        }
+    }
+
+    func setWhysperLogin() {
+        let a = NSAlert()
+        a.messageText = "Whysper login"
+        a.informativeText = "Booth uploads to Whysper as you, and saves each post there as a draft for you to publish. Your login is stored only on this Mac, readable only by you, and sent only to whysper.me."
+        let email = NSTextField(frame: NSRect(x: 0, y: 32, width: 300, height: 24))
+        email.placeholderString = "Email"
+        let pass = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        pass.placeholderString = "Password"
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 56))
+        box.addSubview(email)
+        box.addSubview(pass)
+        a.accessoryView = box
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = email
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let e = email.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), p = pass.stringValue
+        guard !e.isEmpty, !p.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: ["email": e, "password": p]) else { return }
+        let url = root.appendingPathComponent(".whysper_login")
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: root.appendingPathComponent(".whysper_session"))
+        guard FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            alert = "Couldn't save the login."
+            return
+        }
+        Task { await checkWhysper(loginFile: url, code: nil) }
+    }
+
+    private func checkWhysper(loginFile: URL, code: String?) async {
+        job = JobProgress(title: "Checking your Whysper login")
+        let (status, out, err) = await runBooth(["publish", "--whysper-check"] + (code.map { ["--code", $0] } ?? []), capture: true)
+        job = nil
+        if status == 0 {
+            let who = out.components(separatedBy: " as ").last?.components(separatedBy: ";").first ?? "you"
+            showFlash("Signed in to Whysper as \(who)")
+        } else if err.contains("two-factor code"), let c = askTwoFactorCode() {
+            await checkWhysper(loginFile: loginFile, code: c)
+            return
+        } else if err.contains("didn't accept") {
+            try? FileManager.default.removeItem(at: loginFile)
+            alert = "Whysper didn't accept that email and password, so Booth didn't keep them."
+        } else {
+            alert = "Login saved, but Booth couldn't check it:\n\(err.suffix(300))"
+        }
+        if showPublish, let n = project { await loadPublishDraft(n) }
+    }
+
+    private func askTwoFactorCode() -> String? {
+        let a = NSAlert()
+        a.messageText = "Whysper two-factor code"
+        a.informativeText = "Enter the code from your authenticator app. Booth keeps the session, so it asks again only when Whysper signs you out."
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        f.placeholderString = "123456"
+        a.accessoryView = f
+        a.addButton(withTitle: "Continue")
+        a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = f
+        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        let c = f.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return c.isEmpty ? nil : c
+    }
+
+    /// Upload the AAC export to Whysper and save the post there as a draft, then open it.
+    func uploadToWhysper(code: String? = nil) {
+        guard let name = project, let d = publishDraft else { return }
+        let again = d.whysper_url != nil
+        if code == nil {
+            let a = NSAlert()
+            a.messageText = again ? "Make another draft on Whysper?" : "Upload to Whysper as a draft?"
+            a.informativeText = "Booth uploads the audio and saves “\(d.whysper_title ?? d.rendered.title)” as a draft on your Whysper account. Nothing goes public until you publish it there, after checking its tags and visibility."
+                + (d.whysper_url.map { "\n\nThere's already one: \($0)" } ?? "")
+            a.addButton(withTitle: "Upload")
+            a.addButton(withTitle: "Cancel")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+        }
+        phase = .processing
+        job = JobProgress(title: "Publishing to Whysper")
+        Task {
+            let args = ["publish", name, "--whysper-draft", "--yes", "--no-open"] + (again ? ["--again"] : [])
+                + (code.map { ["--code", $0] } ?? [])
+            let (status, _, err) = await runBooth(args, capture: false)
+            job = nil
+            phase = .idle
+            await loadPublishDraft(name)
+            if status == 0, let s = publishDraft?.whysper_url, let u = URL(string: s) {
+                NSWorkspace.shared.open(u)
+                showFlash("Saved as a draft on Whysper: publish it there")
+            } else if err.contains("two-factor code"), let c = askTwoFactorCode() {
+                uploadToWhysper(code: c)
+            } else {
+                alert = "It didn't go to Whysper.\n" + err.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400)
+                    + "\n\n(Details: build/publish/publish.log in the project.)"
             }
         }
     }
@@ -347,6 +446,10 @@ struct PublishSheet: View {
             // after a save or an upload: the body carries the links, the title the subreddits' fixes
             if let r { postBody = r.body; redditTitle = r.reddit_title; if let w = r.whysper_body { wBody = w } }
         }
+        .onChange(of: m.publishDraft?.whysper_url) { _, u in
+            // after a draft upload: keep its link, so Done doesn't save the empty field over it
+            if let u { wURL = u }
+        }
     }
 
     private func load() {
@@ -370,7 +473,11 @@ struct PublishSheet: View {
 
     @ViewBuilder private func whysperBox(_ d: PublishDraft?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Whysper").font(.headline)
+            HStack {
+                Text("Whysper").font(.headline)
+                Spacer()
+                Button(d?.whysper_login == true ? "Change Login…" : "Set Login…") { m.setWhysperLogin() }
+            }
             labeled("Title", count: wTitle.count, max: 100) {
                 HStack(alignment: .top) {
                     TextField("Title, without tags", text: $wTitle, axis: .vertical).lineLimit(1...3)
@@ -401,16 +508,34 @@ struct PublishSheet: View {
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
             HStack(alignment: .top) {
-                Text("Whysper has no way for Booth to post for you. Booth exports the audio as AAC, which Whysper plays as uploaded: upload it, then make the post with these fields.")
+                Text(d?.whysper_login == true
+                     ? "Booth uploads the audio as AAC, which Whysper plays as uploaded, and saves the post as a draft. Check its tags and visibility there, then publish it."
+                     : "Set your login to upload from Booth, or export the audio and make the post yourself with these fields.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button("Export Audio & Open Whysper") {
-                    save()
-                    m.prepareWhysper()
+                VStack(alignment: .trailing) {
+                    Button(d?.whysper_url == nil ? "Upload as Draft…" : "Upload Again…") {
+                        save()
+                        Task {
+                            if let n = m.project { await m.loadPublishDraft(n) }
+                            m.uploadToWhysper()
+                        }
+                    }
+                    .disabled(m.isBusy || d?.whysper_login != true || wTitle.isEmpty || wTitle.count > 100
+                              || (d?.whysper_problems ?? []).contains { $0.blocking })
+                    Button("Export Audio Only") {
+                        save()
+                        m.prepareWhysper()
+                    }
+                    .disabled(m.isBusy)
                 }
-                .disabled(m.isBusy)
             }
-            labeled("Your Whysper post", note: "paste its link once it's up") {
+            if let sc = d?.whysper_script, let u = URL(string: sc) {
+                labeled("Script on Whysper", note: "the draft links it") {
+                    Link(sc, destination: u).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            labeled("Your Whysper post", note: "Booth fills this in for a draft it uploads") {
                 HStack {
                     TextField("https://whysper.me/p/…", text: $wURL)
                     if let u = URL(string: wURL), wURL.hasPrefix("https://whysper.me/") { Link("Open", destination: u) }

@@ -12,3 +12,5 @@ dist/
 .soundgasm_login
 publish.local.json
 .soundgasm_upload.lock
+.whysper_login
+.whysper_session
