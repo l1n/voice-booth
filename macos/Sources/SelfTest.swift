@@ -125,7 +125,7 @@ enum SelfTest {
             let audio = (try? Data(contentsOf: wav16)) ?? Data()
             let sem = DispatchSemaphore(value: 0)
             Task.detached {
-                for _ in 0..<40 {                                     // wait for the model to load
+                for _ in 0..<240 {                    // wait for the model to load (a cold start on a CI VM can take 30 s)
                     if let r = await ws.transcribe(wav: audio, offset: 10), !r.text.isEmpty { heard = r.text; heardWords = r.words; break }
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
