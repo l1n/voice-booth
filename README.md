@@ -101,7 +101,7 @@ somewhere else saves a copy there.
 ## Publishing
 
 **File ▸ Publish…** (⇧⌘P) uploads the master to [Soundgasm](https://soundgasm.net) and then
-opens Reddit's submit page for the post. The sheet starts from the script page: the title with
+opens Reddit's submit page for the post, or prepares a post for [Whysper](https://whysper.me). The sheet starts from the script page: the title with
 all its tags, "Script by u/writer", the script's summary and a link to it. On Reddit the title
 gets `[Script Fill]` after the name. Edit any of it; your changes are kept with the project.
 
@@ -117,6 +117,15 @@ gets `[Script Fill]` after the name. Edit any of it; your changes are kept with 
 - **Reddit's** API needs Reddit's approval these days, so Booth doesn't post for you. It opens the
   submit page with the title and the Soundgasm link filled in, and copies the post's body for
   you to paste. You pick flair and click Post.
+- **Whysper** hosts the audio and the post together, and has no public API, so Booth prepares the
+  post for you to make. It exports the master as AAC 256k, which Whysper plays as uploaded
+  without re-encoding, shows it in Finder and opens Whysper's upload page. The Whysper tab lays
+  out the post the way Whysper wants it, each field with a Copy button: a title of at most 100
+  characters with no tags, then the tags for its tag box. Booth adds NSFW, Audio, Script Fill
+  and a `Script:@writer` credit to the script's tags. That credit uses the writer's scriptbin
+  name, so check it's their Whysper name too. Booth flags a missing gender tag and fewer than
+  three content tags. Whysper's opt-in content tags can go in `publish.local.json` as rules
+  under `"whysper"`, like a subreddit's. Paste the post's link back into the tab once it's up.
 
 Which subreddits a post goes to can follow its title, set in `publish.local.json` in your
 library: `{"subreddits": [{"match": "\\[F4M\\]", "to": ["SomeSub"]}, {"match": ".", "to": ["OtherSub"]}]}`.
@@ -194,6 +203,8 @@ clips are used by default, and `build/credits.txt` lists the attributions CC-BY 
 ./booth publish <name> --soundgasm --reddit   # upload (asks first), then open Reddit
 ./booth publish <name> --find                 # pick up the link once Soundgasm has processed it
 ./booth publish <name> --offer <reddit-url>   # link the writer's script offer (--find-offer searches)
+./booth publish <name> --whysper              # export for Whysper, lay out its post, open its upload page
+./booth publish <name> --whysper-url <url>    # note the Whysper post's link once it's up
 ```
 
 ## Tests

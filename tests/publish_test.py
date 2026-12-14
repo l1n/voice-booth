@@ -229,13 +229,15 @@ os.makedirs(os.path.join(proj2, "build"))
 open(os.path.join(proj2, "source.html"), "w").write(
     "<html><head><title>somewriter: [F4F] Snow Day [Cozy] - scriptbin</title></head><body></body></html>")
 json.dump({"source": "https://scriptbin.works/u/somewriter/snow-day"}, open(os.path.join(proj2, "project.json"), "w"))
-publish.audio_for = lambda project, accept="", artist=None, log=print: audio
+publish.audio_for = lambda project, accept="", artist=None, log=print, fmt=None: audio
+cli._clipboard = lambda text: True          # never touch the real clipboard from a test
 pj = os.path.join(proj2, "publish.json")
 
 
 def run(**kw):
     a = dict(name="demo2", soundgasm=False, find=False, again=False, yes=True, wait=5, reddit=False,
-             login=False, check=False, json=False, no_open=True, offer=None, find_offer=False)
+             login=False, check=False, json=False, no_open=True, offer=None, find_offer=False,
+             whysper=False, whysper_url=None)
     a.update(kw)
     out = io.StringIO()
     try:
@@ -337,6 +339,30 @@ msgs = [x["message"] for x in publish.reddit_problems(d5)]
 checks["content that needs a tag is flagged without it"] = any("[Paired Tag]" in m for m in msgs)
 checks["too few content tags are flagged"] = any("at least 3 content tags; this has 2" in m for m in msgs)
 checks["a disclaimer the subreddit wants is added to the body"] = publish.rendered(d5)["body"].endswith("Adults only.")
+# Whysper: the title without tags, the tags for its tag box, its own checks
+wt, wtags = publish.whysper_title_tags("[F4F/TF] Garden Party [Script Offer] [Cozy] [Picnic] [cozy]", "somewriter")
+checks["Whysper title drops the tags; tags get NSFW, Audio, Script Fill and the credit"] = (
+    wt == "Garden Party" and wtags == ["F4F", "F4TF", "NSFW", "Audio", "Script Fill", "Cozy", "Picnic", "Script:@somewriter"])
+wt, _ = publish.whysper_title_tags("[F4F] " + "word " * 40, "w")
+checks["a long Whysper title is cut at a word to 100"] = len(wt) <= 100 and wt.endswith("…")
+local["rules"]["whysper"] = {"needs": [{"if": "picnic", "tag": "Outdoors"}]}
+json.dump(local, open(os.path.join(LIB, "publish.local.json"), "w"))
+d4 = publish.draft(proj4)
+wp = [x["message"] for x in publish.whysper_problems(d4)]
+checks["Whysper's checks: a tag the content needs"] = any("[Outdoors]" in m for m in wp) \
+    and not any("at least 3 tags" in m for m in wp)
+few = [x["message"] for x in publish.whysper_problems(dict(d4, whysper_tags=["F4F", "NSFW", "Audio", "Cozy"]))]
+checks["Whysper's checks: too few content tags, and a title over 100 blocks"] = \
+    any("at least 3 tags" in m and "has 1" in m for m in few) and \
+    any(x["blocking"] for x in publish.whysper_problems(dict(d4, whysper_title="x" * 101)))
+checks["the Whysper post credits the writer and links the script offer"] = \
+    "Script by u/somewriter: https://www.reddit.com/r/SubC/comments/" in publish.rendered(d4)["whysper_body"]
+code, out = run(name="demo4", whysper=True)
+checks["booth publish --whysper lays out the post"] = code == 0 and "Title:" in out and "Tags:" in out and "Script:@somewriter" in out
+code, out = run(name="demo4", whysper_url="https://example.com/p/x")
+checks["--whysper-url takes only a Whysper link"] = code == 1 and "isn't a Whysper link" in out
+code, out = run(name="demo4", whysper_url="https://whysper.me/p/garden-party-abc")
+checks["the Whysper post's link is kept"] = code == 0 and publish.draft(proj4)["whysper_url"] == "https://whysper.me/p/garden-party-abc"
 code, out = run(name="demo4", offer="https://example.com/not-reddit")
 checks["--offer takes only a Reddit post's link"] = code == 1 and "isn't a Reddit post" in out
 

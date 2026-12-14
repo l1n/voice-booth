@@ -1,5 +1,5 @@
 """voice-booth command line. See `booth help`."""
-import argparse, json, os, subprocess, sys, time
+import argparse, json, os, re, subprocess, sys, time
 
 from .paths import ROOT, PROJECTS
 
@@ -272,6 +272,8 @@ def cmd_publish(a):
     if a.json:
         print(json.dumps(dict(d, rendered=r, reddit_urls=publish.reddit_submit_urls(d), problems=publish.reddit_problems(d),
                               offer_search=publish.offer_search_url(d),
+                              whysper_problems=publish.whysper_problems(d),
+                              whysper_file=publish.whysper_file(p) if os.path.exists(publish.whysper_file(p)) else None,
                               logged_in_as=login and login["username"]), ensure_ascii=False))
         return
     if (a.check or a.soundgasm or a.find) and not login:
@@ -300,6 +302,32 @@ def cmd_publish(a):
         d = publish.draft(p)
         r = publish.rendered(d)
         print(f"script offer: {a.offer or 'none'}")
+    if a.whysper_url is not None:
+        if a.whysper_url and not re.match(r"^https://(www\.)?whysper\.me/", a.whysper_url):
+            raise SystemExit("that isn't a Whysper link (https://whysper.me/p/...)")
+        d["whysper_url"] = a.whysper_url or None
+        publish.save(p, d)
+        print(f"on Whysper: {a.whysper_url or 'none'}")
+        return
+    if a.whysper:
+        # Whysper has no public API: export the file, lay out the post, and open its upload page
+        for x in publish.whysper_problems(d):
+            print(("must fix: " if x["blocking"] else "warning: ") + x["message"])
+        progress.plan(["Preparing audio"])
+        progress.stage("Preparing audio", "AAC 256k, which Whysper plays as uploaded")
+        path = publish.audio_for(p, artist=login and login["username"], fmt="m4a")
+        print(f"Audio file (upload it, or drag it in): {path}")
+        print(f"\nTitle:\n  {d['whysper_title']}\n\nTags:\n  {', '.join(d['whysper_tags'])}\n\nBody:\n  "
+              + r["whysper_body"].replace("\n", "\n  "))
+        if any(t.startswith("Script:@") for t in d["whysper_tags"]):
+            print("  (the Script:@ credit uses the writer's scriptbin name: check it's theirs on Whysper)")
+        if d.get("soundgasm_url"):
+            print(f"\nAlso posted on:\n  {d['soundgasm_url']}")
+        print("\n" + ("The body is on the clipboard." if _clipboard(r["whysper_body"]) else ""))
+        if not a.no_open:
+            subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", publish.WHYSPER + "/create/upload"], check=False)
+        print(f"Once it's posted: booth publish {a.name} --whysper-url LINK")
+        return
     if a.find_offer:
         u = publish.offer_search_url(d)
         print(u)
@@ -517,6 +545,8 @@ def main(argv=None):
     s.add_argument("--find", action="store_true", help="look for this title on your Soundgasm profile and note its link")
     s.add_argument("--offer", metavar="URL", help="the writer's script offer on Reddit; the post links it instead of the script")
     s.add_argument("--find-offer", action="store_true", help="open Reddit's search for the writer's script offer")
+    s.add_argument("--whysper", action="store_true", help="export the audio for Whysper, lay out its post, open its upload page")
+    s.add_argument("--whysper-url", metavar="URL", help="note the Whysper post's link once it's up")
     s.add_argument("--wait", type=float, default=None,
                    help="seconds to wait for Soundgasm to process an upload (default 300 after an upload, 0 for --find)")
     s.add_argument("--no-open", action="store_true", help="print Reddit's URL instead of opening it")

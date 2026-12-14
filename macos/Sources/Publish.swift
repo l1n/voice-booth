@@ -8,6 +8,7 @@ struct PublishDraft: Decodable, Equatable {
         var description: String
         var reddit_title: String
         var body: String
+        var whysper_body: String?
     }
     var subreddits: [String]
     var soundgasm_url: String?
@@ -18,6 +19,11 @@ struct PublishDraft: Decodable, Equatable {
     var script_offer: String?
     var offer_search: String?
     var problems: [Problem]?
+    var whysper_title: String?
+    var whysper_tags: [String]?
+    var whysper_url: String?
+    var whysper_problems: [Problem]?
+    var whysper_file: String?
     /// What a subreddit's rules (publish.local.json) say about the post; blocking ones stop it.
     struct Problem: Decodable, Equatable, Hashable { var sub: String; var blocking: Bool; var message: String }
 }
@@ -43,7 +49,7 @@ extension AppModel {
 
     /// The sheet's edits go into <project>/publish.json, which `booth publish` reads.
     func savePublish(title: String, description: String, redditTitle: String, body: String, subreddits: [String],
-                     scriptOffer: String) {
+                     scriptOffer: String, whysperTitle: String, whysperTags: [String], whysperBody: String, whysperURL: String) {
         guard let dir = projectDir else { return }
         let u = dir.appendingPathComponent("publish.json")
         var d = (try? Data(contentsOf: u)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
@@ -54,6 +60,11 @@ extension AppModel {
         d["subreddits"] = subreddits
         let offer = scriptOffer.trimmingCharacters(in: .whitespacesAndNewlines)
         d["script_offer"] = offer.isEmpty ? nil : offer
+        d["whysper_title"] = whysperTitle
+        d["whysper_tags"] = whysperTags
+        d["whysper_body"] = whysperBody
+        let wurl = whysperURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        d["whysper_url"] = wurl.hasPrefix("https://whysper.me/") ? wurl : nil
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: u, options: .atomic)
         }
@@ -150,6 +161,27 @@ extension AppModel {
         }
     }
 
+    /// Whysper has no public API: export the AAC file it plays as uploaded, show it in Finder, and
+    /// open Whysper's upload page; the sheet's Copy buttons carry the post's fields over.
+    func prepareWhysper() {
+        guard let name = project else { return }
+        phase = .processing
+        job = JobProgress(title: "Preparing for Whysper")
+        Task {
+            let (code, _, err) = await runBooth(["publish", name, "--whysper", "--no-open"], capture: false)
+            job = nil
+            phase = .idle
+            await loadPublishDraft(name)
+            guard code == 0, let f = publishDraft?.whysper_file else {
+                alert = "Couldn't export the audio for Whysper.\n\(err.suffix(400))"
+                return
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: f)])
+            if let u = URL(string: "https://whysper.me/create/upload") { NSWorkspace.shared.open(u) }
+            showFlash("Upload the file Finder shows, then make the post with the fields here")
+        }
+    }
+
     /// Reddit's submit page, title and link filled in; the body goes on the clipboard.
     func openReddit() {
         guard let d = publishDraft else { return }
@@ -182,6 +214,15 @@ struct PublishSheet: View {
     @State private var postBody = ""
     @State private var subs = ""
     @State private var offer = ""
+    @State private var wTitle = ""
+    @State private var wTags = ""
+    @State private var wBody = ""
+    @State private var wURL = ""
+    @AppStorage("publishTab") private var tab = 0
+
+    private var wTagList: [String] {
+        wTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
 
     private var subList: [String] {
         subs.split(whereSeparator: { $0 == "," || $0 == " " }).map { String($0).replacingOccurrences(of: "r/", with: "") }.filter { !$0.isEmpty }
@@ -190,8 +231,17 @@ struct PublishSheet: View {
     var body: some View {
         let d = m.publishDraft
         VStack(alignment: .leading, spacing: 14) {
-            Text("Publish").font(.title2.bold())
-            GroupBox {
+            HStack {
+                Text("Publish").font(.title2.bold())
+                Spacer()
+                Picker("", selection: $tab) {
+                    Text("Soundgasm").tag(0)
+                    Text("Reddit").tag(1)
+                    Text("Whysper").tag(2)
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 320)
+            }
+            if tab == 0 { GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Soundgasm").font(.headline)
@@ -231,8 +281,8 @@ struct PublishSheet: View {
                     }
                 }
                 .padding(6)
-            }
-            GroupBox {
+            } }
+            if tab == 1 { GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Reddit").font(.headline)
                     labeled("Subreddits") { TextField("e.g. SomeSub, AnotherSub", text: $subs) }
@@ -270,7 +320,8 @@ struct PublishSheet: View {
                     }
                 }
                 .padding(6)
-            }
+            } }
+            if tab == 2 { GroupBox { whysperBox(d).padding(6) } }
             if let job = m.job {
                 ProgressView(value: job.frac) {
                     Text(job.stage.isEmpty ? job.title : job.stage) + Text(job.detail.isEmpty ? "" : " · \(job.detail)").foregroundColor(.secondary)
@@ -294,7 +345,7 @@ struct PublishSheet: View {
         }
         .onChange(of: m.publishDraft?.rendered) { _, r in
             // after a save or an upload: the body carries the links, the title the subreddits' fixes
-            if let r { postBody = r.body; redditTitle = r.reddit_title }
+            if let r { postBody = r.body; redditTitle = r.reddit_title; if let w = r.whysper_body { wBody = w } }
         }
     }
 
@@ -306,11 +357,76 @@ struct PublishSheet: View {
         postBody = d.rendered.body
         subs = d.subreddits.joined(separator: ", ")
         offer = d.script_offer ?? ""
+        wTitle = d.whysper_title ?? ""
+        wTags = (d.whysper_tags ?? []).joined(separator: ", ")
+        wBody = d.rendered.whysper_body ?? ""
+        wURL = d.whysper_url ?? ""
     }
 
     private func save() {
         m.savePublish(title: title, description: desc, redditTitle: redditTitle, body: postBody, subreddits: subList,
-                      scriptOffer: offer)
+                      scriptOffer: offer, whysperTitle: wTitle, whysperTags: wTagList, whysperBody: wBody, whysperURL: wURL)
+    }
+
+    @ViewBuilder private func whysperBox(_ d: PublishDraft?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Whysper").font(.headline)
+            labeled("Title", count: wTitle.count, max: 100) {
+                HStack(alignment: .top) {
+                    TextField("Title, without tags", text: $wTitle, axis: .vertical).lineLimit(1...3)
+                    copyButton(wTitle)
+                }
+            }
+            labeled("Tags", note: "\(wTagList.count) tags, for Whysper's tag box"
+                    + (wTagList.contains { $0.hasPrefix("Script:@") } ? " · check the writer's Whysper name in Script:@" : "")) {
+                HStack(alignment: .top) {
+                    TextField("F4A, NSFW, Audio, …", text: $wTags, axis: .vertical).lineLimit(3...6)
+                    copyButton(wTagList.joined(separator: ", "))
+                }
+            }
+            labeled("Body", count: wBody.count, max: 25_000) {
+                HStack(alignment: .top) {
+                    editor($wBody, height: 110)
+                    copyButton(wBody)
+                }
+            }
+            if let s = d?.soundgasm_url {
+                labeled("Also posted on") {
+                    HStack { Text(s).lineLimit(1).truncationMode(.middle).textSelection(.enabled); Spacer(); copyButton(s) }
+                }
+            }
+            ForEach(d?.whysper_problems ?? [], id: \.self) { p in
+                Label(p.message, systemImage: p.blocking ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(p.blocking ? Color.red : Color.orange)
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(alignment: .top) {
+                Text("Whysper has no way for Booth to post for you. Booth exports the audio as AAC, which Whysper plays as uploaded: upload it, then make the post with these fields.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Export Audio & Open Whysper") {
+                    save()
+                    m.prepareWhysper()
+                }
+                .disabled(m.isBusy)
+            }
+            labeled("Your Whysper post", note: "paste its link once it's up") {
+                HStack {
+                    TextField("https://whysper.me/p/…", text: $wURL)
+                    if let u = URL(string: wURL), wURL.hasPrefix("https://whysper.me/") { Link("Open", destination: u) }
+                }
+            }
+        }
+    }
+
+    private func copyButton(_ text: String) -> some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            m.showFlash("Copied")
+        } label: { Image(systemName: "doc.on.doc") }
+        .help("Copy")
+        .disabled(text.isEmpty)
     }
 
     private func labeled<C: View>(_ label: String, count: Int? = nil, max: Int? = nil, note: String? = nil,

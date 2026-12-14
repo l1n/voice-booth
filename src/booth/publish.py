@@ -202,7 +202,8 @@ def _saved(project):
 
 def save(project, d):
     keep = {k: d[k] for k in ("title", "description", "reddit_title", "body", "subreddits",
-                              "soundgasm_url", "uploaded", "file", "script_offer") if d.get(k) not in (None, "")}
+                              "soundgasm_url", "uploaded", "file", "script_offer",
+                              "whysper_title", "whysper_tags", "whysper_body", "whysper_url") if d.get(k) not in (None, "", [])}
     json.dump(keep, open(os.path.join(project, "publish.json"), "w"), indent=1, ensure_ascii=False)
 
 
@@ -223,7 +224,13 @@ def draft(project):
                                     d["subreddits"])
     d["script_title"] = full
     d["vars"] = {"title": d["title"], "writer": si["writer"] or "", "script_url": si["url"] or "",
-                 "summary": script_summary(project), "soundgasm": d["soundgasm_url"] or "{soundgasm}"}
+                 "summary": script_summary(project), "soundgasm": d["soundgasm_url"] or "{soundgasm}",
+                 "script_link": d["script_offer"] or si["url"] or ""}
+    wt, wtags = whysper_title_tags(full, si["writer"])
+    d["whysper_title"] = s.get("whysper_title") or wt
+    d["whysper_tags"] = s.get("whysper_tags") or rename_tags(wtags, "whysper")
+    d["whysper_body"] = s.get("whysper_body") or WHYSPER_BODY
+    d["whysper_url"] = s.get("whysper_url")
     return d
 
 
@@ -248,7 +255,101 @@ def rendered(d):
     return {"title": d["title"],
             "description": soundgasm_text(fill(credit_lines(d["description"], v["writer"]), v)),
             "reddit_title": d["reddit_title"],
-            "body": body}
+            "body": body,
+            "whysper_body": fill(credit_lines(d.get("whysper_body") or WHYSPER_BODY, v["writer"]), v)}
+
+
+# whysper --------------------------------------------------------------------
+#
+# Whysper (whysper.me) hosts the audio and the post together. It has no public API, so Booth
+# prepares the post (a title without tags, the tags for its tag box, the body, an AAC file it
+# plays as uploaded) and you post it there. Its tag rules beyond the basics below can go in
+# publish.local.json under "rules" -> "whysper", like a subreddit's.
+
+WHYSPER = "https://whysper.me"
+WHYSPER_TITLE_MAX = 100
+WHYSPER_BODY_MAX = 25_000
+WHYSPER_BODY = ("{summary}\n\nScript by u/{writer}: {script_link}\n\n"
+                "Voiced by an adult, for adults 18+. This is a work of fiction.")
+
+
+def whysper_title_tags(full, writer):
+    """'[F4F] Name [Script Offer] [a] [b]' -> ('Name', ['F4F', 'NSFW', 'Audio', 'Script Fill', 'a', 'b',
+    'Script:@writer']): Whysper wants the title without tags and the tags in their own box."""
+    head, rest = _split_title(full)
+    name = " ".join(re.sub(r"\[[^\]]*\]", " ", head).split())
+    if len(name) > WHYSPER_TITLE_MAX:
+        name = name[:WHYSPER_TITLE_MAX - 1].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+    lead, tags = [], []
+    for t in re.findall(r"\[([^\]]*)\]", head) + ["\0"] + re.findall(r"\[([^\]]*)\]", rest):
+        if t == "\0":
+            lead, tags = tags, []
+            continue
+        t = " ".join(t.split())
+        m = re.fullmatch(r"([A-Za-z]+4[A-Za-z]+)((?:/[A-Za-z0-9]+)+)", t)
+        if m:
+            sp = m.group(1).split("4")[0]
+            tags += [m.group(1)] + [x if "4" in x else f"{sp}4{x}" for x in m.group(2).strip("/").split("/")]
+            continue
+        if re.fullmatch(r"(?i)script\s+offer", t):
+            t = FILL_TAG.strip("[]")
+        if t:
+            tags.append(t)
+    out = lead + ([] if any(x.lower() in ("nsfw", "sfw") for x in lead + tags) else ["NSFW"]) + ["Audio"]
+    if writer and not any(x.lower() == FILL_TAG.strip("[]").lower() for x in tags):
+        out.append(FILL_TAG.strip("[]"))
+    out += tags + ([f"Script:@{writer}"] if writer else [])
+    seen, uniq = set(), []
+    for t in out:
+        if t.lower() not in seen:
+            seen.add(t.lower())
+            uniq.append(t)
+    return name, uniq[:100]
+
+
+def rename_tags(tags, dest):
+    for _, r in sub_rules([dest]):
+        ren = {k.lower(): v for k, v in r.get("rename", {}).items()}
+        tags = [ren.get(t.lower(), t) for t in tags]
+    return tags
+
+
+def whysper_problems(d):
+    """What's wrong with the Whysper post, by Whysper's own limits and any "whysper" rules."""
+    r = rendered(d)
+    tags, out = d["whysper_tags"], []
+    def say(msg, blocking=False):
+        out.append({"sub": "whysper", "blocking": blocking, "message": msg})
+    if not d["whysper_title"].strip():
+        say("Whysper needs a title", True)
+    elif len(d["whysper_title"]) > WHYSPER_TITLE_MAX:
+        say(f"Whysper titles take at most {WHYSPER_TITLE_MAX} characters; this is {len(d['whysper_title'])}", True)
+    if not r["whysper_body"].strip():
+        say("Whysper needs some text in the post", True)
+    elif len(r["whysper_body"]) > WHYSPER_BODY_MAX:
+        say(f"Whysper posts take at most {WHYSPER_BODY_MAX} characters; this is {len(r['whysper_body'])}", True)
+    if len(tags) > 100:
+        say(f"Whysper takes at most 100 tags; this has {len(tags)}", True)
+    if not any(t.lower() in ("nsfw", "sfw") for t in tags):
+        say("Whysper wants an NSFW or SFW tag")
+    if not any(re.fullmatch(r"[A-Za-z]+4[A-Za-z]+", t) for t in tags):
+        say("Whysper wants a gender tag (Speaker4Listener, e.g. F4A)")
+    plain = [t for t in tags if not re.fullmatch(r"(?i)[A-Za-z]+4[A-Za-z]+|n?sfw|audio|script fill|\w+:@\S+", t)]
+    if len(plain) < 3:
+        say(f"Whysper wants at least 3 tags about the content; this has {len(plain)}")
+    text = " ".join(tags)
+    for _, rule in sub_rules(["whysper"]):
+        for n in rule.get("needs", []):
+            want = n.get("match") or re.escape(n["tag"])
+            if re.search(n["if"], text, re.I) and not any(re.fullmatch(r"(?i)(?:" + want + r")", t) for t in tags):
+                say(f"Whysper wants [{n['tag']}] here" + (f" ({n['note']})" if n.get("note") else ""))
+    return out
+
+
+def whysper_file(project):
+    """Where the Whysper upload is exported: AAC 256k, which Whysper plays as uploaded."""
+    from .render import export_title
+    return os.path.join(project, "build", "publish", f"{export_title(project)}.m4a")
 
 
 def offer_search_url(d):
@@ -587,11 +688,11 @@ def _new_text(before, after):
     return [t for t in _texts(after) if t not in seen]
 
 
-def audio_for(project, accept="", artist=None, log=print):
-    """The file to upload: the mastered export (mp3 unless the form only takes m4a)."""
+def audio_for(project, accept="", artist=None, log=print, fmt=None):
+    """The file to upload: the mastered export (mp3 unless the form only takes m4a, or `fmt`)."""
     from .render import export_master, export_title
     a = accept.lower()
-    fmt = "m4a" if a and "mp3" not in a and "mpeg" not in a and ("m4a" in a or "mp4" in a) else "mp3"
+    fmt = fmt or ("m4a" if a and "mp3" not in a and "mpeg" not in a and ("m4a" in a or "mp4" in a) else "mp3")
     dest = os.path.join(project, "build", "publish", f"{export_title(project)}.{fmt}")
     src = os.path.join(project, "build", "premix.flac")
     if not os.path.exists(src):
