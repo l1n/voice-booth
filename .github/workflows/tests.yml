@@ -49,6 +49,8 @@ jobs:
         run: result/bin/python3 -I tests/dsp_test.py
       - name: Publishing (stand-in Soundgasm)
         run: result/bin/python3 -I tests/publish_test.py
+      - name: Podfics (stand-in AO3)
+        run: result/bin/python3 -I tests/ao3_test.py
       - name: Sandbox (Seatbelt)
         run: result/bin/python3 -I tests/sandbox_test.py
       - name: Synthetic project (macOS say)
@@ -102,6 +104,8 @@ jobs:
         run: result/bin/python3 -I tests/dsp_test.py
       - name: Publishing (stand-in Soundgasm)
         run: result/bin/python3 -I tests/publish_test.py
+      - name: Podfics (stand-in AO3)
+        run: result/bin/python3 -I tests/ao3_test.py
       - name: Sandbox (Landlock)
         run: result/bin/python3 -I tests/sandbox_test.py
       - name: Parse a script (sandboxed CLI)

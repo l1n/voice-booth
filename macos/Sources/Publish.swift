@@ -26,6 +26,25 @@ struct PublishDraft: Decodable, Equatable {
     var whysper_file: String?
     var whysper_login: Bool?
     var whysper_script: String?
+    var ao3: AO3Post?
+    /// A podfic's fields for AO3's New Work form (src/booth/ao3.py); nil for other projects.
+    struct AO3Post: Decodable, Equatable {
+        var title: String
+        var summary: String
+        var tags: [String]
+        var body: String
+        var inspired_by: String?
+        var audio: String
+        var url: String?
+        var rating: String?
+        var language: String?
+        var warnings: [String]
+        var fandoms: [String]
+        var categories: [String]
+        var relationships: [String]
+        var characters: [String]
+        var problems: [Problem]
+    }
     /// What a subreddit's rules (publish.local.json) say about the post; blocking ones stop it.
     struct Problem: Decodable, Equatable, Hashable { var sub: String; var blocking: Bool; var message: String }
 }
@@ -70,6 +89,33 @@ extension AppModel {
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: u, options: .atomic)
         }
+    }
+
+    /// The AO3 tab's edits. Only what you changed is kept, so the rest follows the audio's link and length.
+    func saveAO3(title: String, summary: String, tags: [String], body: String, audio: String, url: String) {
+        guard let dir = projectDir, let was = publishDraft?.ao3 else { return }
+        let u = dir.appendingPathComponent("publish.json")
+        var d = (try? Data(contentsOf: u)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        if title != was.title { d["ao3_title"] = title }
+        if summary != was.summary { d["ao3_summary"] = summary }
+        if tags != was.tags { d["ao3_tags"] = tags }
+        if body != was.body { d["ao3_body"] = body }
+        let a = audio.trimmingCharacters(in: .whitespacesAndNewlines), p = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        d["ao3_audio"] = a.hasPrefix("https://") ? a : nil
+        d["ao3_url"] = p.hasPrefix("https://") ? p : nil
+        if let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: u, options: .atomic)
+        }
+    }
+
+    /// AO3's New Work page, with the work text on the clipboard.
+    func openAO3() {
+        guard let p = publishDraft?.ao3 else { return }
+        if let bad = p.problems.first(where: { $0.blocking }) { alert = bad.message; return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(p.body, forType: .string)
+        if let u = URL(string: "https://archiveofourown.org/works/new") { NSWorkspace.shared.open(u) }
+        showFlash("The work text is on the clipboard: paste it with AO3's editor set to HTML")
     }
 
     /// Booth ▸ Soundgasm Login…: saved only on this Mac (readable only by you), sent only to
@@ -317,10 +363,18 @@ struct PublishSheet: View {
     @State private var wTags = ""
     @State private var wBody = ""
     @State private var wURL = ""
+    @State private var aTitle = ""
+    @State private var aSummary = ""
+    @State private var aTags = ""
+    @State private var aBody = ""
+    @State private var aAudio = ""
+    @State private var aURL = ""
     @AppStorage("publishTab") private var tab = 0
 
-    private var wTagList: [String] {
-        wTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    private var wTagList: [String] { list(wTags) }
+
+    private func list(_ s: String) -> [String] {
+        s.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     }
 
     private var subList: [String] {
@@ -337,6 +391,7 @@ struct PublishSheet: View {
                     Text("Soundgasm").tag(0)
                     Text("Reddit").tag(1)
                     Text("Whysper").tag(2)
+                    if d?.ao3 != nil { Text("AO3").tag(3) }
                 }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 320)
             }
@@ -421,6 +476,7 @@ struct PublishSheet: View {
                 .padding(6)
             } }
             if tab == 2 { GroupBox { whysperBox(d).padding(6) } }
+            if tab == 3, let p = d?.ao3 { GroupBox { ao3Box(p).padding(6) } }
             if let job = m.job {
                 ProgressView(value: job.frac) {
                     Text(job.stage.isEmpty ? job.title : job.stage) + Text(job.detail.isEmpty ? "" : " · \(job.detail)").foregroundColor(.secondary)
@@ -446,6 +502,7 @@ struct PublishSheet: View {
             // after a save or an upload: the body carries the links, the title the subreddits' fixes
             if let r { postBody = r.body; redditTitle = r.reddit_title; if let w = r.whysper_body { wBody = w } }
         }
+        .onChange(of: m.publishDraft?.ao3) { _, _ in loadAO3() }
         .onChange(of: m.publishDraft?.whysper_url) { _, u in
             // after a draft upload: keep its link, so Done doesn't save the empty field over it
             if let u { wURL = u }
@@ -464,11 +521,91 @@ struct PublishSheet: View {
         wTags = (d.whysper_tags ?? []).joined(separator: ", ")
         wBody = d.rendered.whysper_body ?? ""
         wURL = d.whysper_url ?? ""
+        loadAO3()
+        if d.ao3 == nil && tab == 3 { tab = 0 }
+    }
+
+    private func loadAO3() {
+        guard let p = m.publishDraft?.ao3 else { return }
+        aTitle = p.title
+        aSummary = p.summary
+        aTags = p.tags.joined(separator: ", ")
+        aBody = p.body
+        aAudio = p.audio
+        aURL = p.url ?? ""
+    }
+
+    /// Save, then lay the post out again (the audio's link goes into the text and tags).
+    private func refreshAO3(then done: @escaping () -> Void = {}) {
+        save()
+        Task {
+            if let n = m.project { await m.loadPublishDraft(n) }
+            done()
+        }
     }
 
     private func save() {
         m.savePublish(title: title, description: desc, redditTitle: redditTitle, body: postBody, subreddits: subList,
                       scriptOffer: offer, whysperTitle: wTitle, whysperTags: wTagList, whysperBody: wBody, whysperURL: wURL)
+        m.saveAO3(title: aTitle, summary: aSummary, tags: list(aTags), body: aBody, audio: aAudio, url: aURL)
+    }
+
+    @ViewBuilder private func ao3Box(_ p: PublishDraft.AO3Post) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Archive of Our Own").font(.headline)
+            labeled("Audio file's link", note: "on your own host: AO3 doesn't host audio") {
+                HStack {
+                    TextField("https://…/podfic.mp3", text: $aAudio).onSubmit { refreshAO3() }
+                    Button("Use Link") { refreshAO3() }.disabled(aAudio == p.audio)
+                }
+            }
+            labeled("Title", count: aTitle.count, max: 255) {
+                HStack { TextField("[Podfic] Title", text: $aTitle); copyButton(aTitle) }
+            }
+            labeled("From the fic", note: "copy each into its field") {
+                VStack(alignment: .leading, spacing: 3) {
+                    fact("Rating", p.rating ?? "")
+                    fact("Warnings", p.warnings.joined(separator: ", "))
+                    fact("Fandoms", p.fandoms.joined(separator: ", "))
+                    fact("Categories", p.categories.joined(separator: ", "))
+                    fact("Relationships", p.relationships.joined(separator: ", "))
+                    fact("Characters", p.characters.joined(separator: ", "))
+                    fact("Inspired by", p.inspired_by ?? "")
+                }
+            }
+            labeled("Additional tags") {
+                HStack(alignment: .top) {
+                    TextField("Podfic, …", text: $aTags, axis: .vertical).lineLimit(2...4)
+                    copyButton(aTags)
+                }
+            }
+            labeled("Summary", count: aSummary.count, max: 1250) {
+                HStack(alignment: .top) { editor($aSummary, height: 60); copyButton(aSummary) }
+            }
+            labeled("Work text", note: "HTML") {
+                HStack(alignment: .top) { editor($aBody, height: 90); copyButton(aBody) }
+            }
+            ForEach(p.problems, id: \.self) { x in
+                Label(x.message, systemImage: x.blocking ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(x.blocking ? Color.red : Color.orange)
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(alignment: .top) {
+                TextField("Your AO3 post's link, once it's up", text: $aURL)
+                Button("Copy Text & Open AO3") { refreshAO3 { m.openAO3() } }
+            }
+        }
+    }
+
+    @ViewBuilder private func fact(_ label: String, _ value: String) -> some View {
+        if !value.isEmpty {
+            HStack {
+                Text(label).foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
+                Text(value).lineLimit(1).truncationMode(.tail).textSelection(.enabled).help(value)
+                Spacer()
+                copyButton(value)
+            }
+        }
     }
 
     @ViewBuilder private func whysperBox(_ d: PublishDraft?) -> some View {

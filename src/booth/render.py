@@ -587,10 +587,15 @@ def script_info(project):
     """What the import saved about the script: its full title (with tags), its writer and URL."""
     import html as _html
     p = os.path.join(project, "source.html")
-    out = {"full_title": None, "writer": None, "url": None}
+    out = {"full_title": None, "writer": None, "url": None, "work": None}
     mp = os.path.join(project, "project.json")
     if os.path.exists(mp):
-        out["url"] = json.load(open(mp)).get("source")
+        meta = json.load(open(mp))
+        out["url"] = meta.get("source")
+        if meta.get("kind") == "podfic":            # a fic from AO3: the import kept its details
+            from . import ao3
+            w = meta["work"]
+            return {"full_title": ao3.full_title(w), "writer": ao3.writer(w) or None, "url": w["url"], "work": w}
     if os.path.exists(p):
         m = _re.search(r"<title>(.*?)</title>", open(p, encoding="utf-8", errors="replace").read(), _re.S)
         if m:
@@ -613,10 +618,11 @@ def export_title(project):
     return t or os.path.basename(os.path.abspath(project))
 
 
-def export_tags(project, artist=None, genre="Audio Roleplay"):
+def export_tags(project, artist=None, genre=None):
     """Tags for an exported release: title, artist (the performer), composer (the script's
     writer), a comment crediting the script with its link, genre, year, encoder."""
     si = script_info(project)
+    genre = genre if genre is not None else "Podfic" if si["work"] else "Audio Roleplay"
     tags = {"title": export_title(project)}
     if artist:
         tags["artist"] = artist
@@ -624,7 +630,7 @@ def export_tags(project, artist=None, genre="Audio Roleplay"):
         tags["composer"] = si["writer"]
     credit = []
     if si["full_title"]:
-        credit.append(f"Script: \u201c{si['full_title']}\u201d")
+        credit.append(f"{'Podfic of' if si['work'] else 'Script:'} \u201c{si['full_title']}\u201d")
     if si["writer"]:
         credit.append(f"by {si['writer']}")
     if si["url"]:
@@ -638,7 +644,7 @@ def export_tags(project, artist=None, genre="Audio Roleplay"):
     return tags
 
 
-def export_master(project, dest, target_I=-16.0, target_TP=-1.5, artist=None, genre="Audio Roleplay", log=None):
+def export_master(project, dest, target_I=-16.0, target_TP=-1.5, artist=None, genre=None, log=None):
     """Master the saved mix (build/premix.flac) straight into dest's format (.mp3 V0, .m4a AAC
     256k, .wav 24-bit, .flac), verified to the same loudness and true-peak targets."""
     src = os.path.join(project, "build", "premix.flac")
@@ -654,7 +660,7 @@ def export_master(project, dest, target_I=-16.0, target_TP=-1.5, artist=None, ge
     return dest
 
 
-def export_range(project, dest, start, end, artist=None, genre="Audio Roleplay", log=None):
+def export_range(project, dest, start, end, artist=None, genre=None, log=None):
     """Export part of the master (start..end s): the saved mix with exactly the master's gain and
     limiter, so it sounds as it does in the full release (not re-normalized on its own)."""
     src = os.path.join(project, "build", "premix.flac")

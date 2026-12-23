@@ -43,8 +43,9 @@ Its Freesound key goes in `.freesound_key` or `$FREESOUND_TOKEN`.
 
 ## Scripts
 
-Start a project from a [scriptbin.works](https://scriptbin.works) link or a Markdown file
-(File ▸ New Project from Script…). Booth understands the usual notation:
+Start a project from a [scriptbin.works](https://scriptbin.works) link, a work on
+[AO3](https://archiveofourown.org) (see [Podfics](#podfics)), or a Markdown file
+(File ▸ New Project from Script…). In a script, Booth understands the usual notation:
 
 | Notation | Meaning |
 |---|---|
@@ -55,6 +56,19 @@ Start a project from a [scriptbin.works](https://scriptbin.works) link or a Mark
 | `[laughs]` | a non-verbal for you to perform |
 | `(softly)` | a tone note for the line |
 | `*word*` | emphasis |
+
+## Podfics
+
+Give New Project a link to a work on AO3 to record a podfic of it. A `/works/…` link brings in every
+chapter; a `/works/…/chapters/…` link brings in only that chapter. The script starts with the title and
+author, then has the chapter headings and the text. The summary and notes go in `instructions.md`.
+
+AO3 turns programs away when it's busy, and some works show only to logged-in users. For those,
+open the work in your browser, choose **Download ▸ HTML**, and pick that file in New Project. Before
+you record, check that the author welcomes podfic; their profile usually says.
+
+A fic is prose, so (parentheses) and [brackets] are read out like the rest. For a sound effect,
+add `[SFX: door opens]` to the project's `script.md`.
 
 ## Recording
 
@@ -132,6 +146,14 @@ gets `[Script Fill]` after the name. Edit any of it; your changes are kept with 
   like a subreddit's. Without a login, **Export Audio Only** gives you the file, and each field
   has a Copy button.
 
+- **AO3**, for podfics. AO3 has no API and doesn't host audio, so Booth lays out the fields of its
+  New Work form for you to paste: `[Podfic] Title`, the fic's rating, warnings, fandoms and tags, the
+  Podfic, Podfic Length and Audio Format tags, and the fic's link for "inspired by". Put the audio
+  file on a host of your own and give Booth its direct link; the work text then has a player, a
+  download link, the length and the credit. Without one, it links your Soundgasm upload instead.
+  A podfic's Soundgasm, Reddit and Whysper posts are titled `[Podfic] Title by author` and credit the
+  author and the fic, with no Script Fill tag.
+
 Which subreddits a post goes to can follow its title, set in `publish.local.json` in your
 library: `{"subreddits": [{"match": "\\[F4M\\]", "to": ["SomeSub"]}, {"match": ".", "to": ["OtherSub"]}]}`.
 The first rule whose pattern matches the title wins.
@@ -197,6 +219,7 @@ clips are used by default, and `build/credits.txt` lists the attributions CC-BY 
 
 ```
 ./booth new <scriptbin-url|file.md> <name>    # start a project
+./booth new <ao3-url|saved.html> <name>       # start a podfic of a work on AO3
 ./booth rec <name>                            # record in the terminal
 ./booth all <name>                            # build + sfx + render + review
 ./booth export <name> --to out.m4a [--artist NAME] [--start S --end E]
@@ -211,6 +234,7 @@ clips are used by default, and `build/credits.txt` lists the attributions CC-BY 
 ./booth publish --whysper-login               # save your Whysper login (--whysper-check tries it)
 ./booth publish <name> --whysper-draft        # upload to Whysper as a draft (asks first; --code for 2FA)
 ./booth publish <name> --whysper              # or: export for Whysper and lay out its post yourself
+./booth publish <name> --ao3 --ao3-audio <url> # a podfic: lay out its AO3 post, playing the file at that link
 ```
 
 ## Tests
@@ -224,6 +248,7 @@ result/bin/python3 -I tests/regression.py projects/_synth
 result/bin/python3 -I tests/edits_test.py projects/_synth
 result/bin/python3 -I tests/sandbox_test.py               # the sandbox holds
 result/bin/python3 -I tests/publish_test.py               # publishing, against a stand-in Soundgasm
+result/bin/python3 -I tests/ao3_test.py                   # podfics, against a stand-in AO3
 Booth.app/Contents/MacOS/Booth --selftest
 macos/test_bundle.sh dist/Booth.app                        # the standalone app, without Nix
 ```

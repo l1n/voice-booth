@@ -21,10 +21,14 @@ post goes to comes from `publish.local.json` in the library:
     {"subreddits": [{"match": "\\\\[F4F\\\\]", "to": ["SomeSub"]}, {"match": ".", "to": ["OtherSub"]}]}
 
 The first rule whose regex matches the title wins.
+
+A podfic (a project of a fic from AO3) is titled and credited as one on every site, and gets an
+AO3 post too; see ao3.py.
 """
 import html, http.cookiejar, json, os, re, time, urllib.error, urllib.parse, urllib.request
 from html.parser import HTMLParser
 
+from . import ao3
 from .paths import HOME
 
 SOUNDGASM = os.environ.get("BOOTH_SOUNDGASM_URL", "https://soundgasm.net").rstrip("/")
@@ -35,6 +39,9 @@ SOUNDGASM_TITLE_MAX = 256        # Soundgasm's own limit; its form doesn't say s
 
 DESCRIPTION = "Script by u/{writer}\n\n{summary}\n\n{script_url}"
 BODY = "{soundgasm}\n\nScript by u/{writer}: {script_url}\n\n{summary}"
+
+PODFIC_DESCRIPTION = "Podfic of \u201c{work}\u201d by {writer}\n\n{summary}\n\n{script_url}"
+PODFIC_BODY = "{soundgasm}\n\nPodfic of \u201c{work}\u201d by {writer}: {script_url}\n\n{summary}"
 
 
 # draft ----------------------------------------------------------------------
@@ -208,7 +215,8 @@ def _saved(project):
 def save(project, d):
     keep = {k: d[k] for k in ("title", "description", "reddit_title", "body", "subreddits",
                               "soundgasm_url", "uploaded", "file", "script_offer",
-                              "whysper_title", "whysper_tags", "whysper_body", "whysper_url", "whysper_script")
+                              "whysper_title", "whysper_tags", "whysper_body", "whysper_url", "whysper_script",
+                              "ao3_title", "ao3_summary", "ao3_tags", "ao3_body", "ao3_audio", "ao3_url")
             if d.get(k) not in (None, "", [])}
     json.dump(keep, open(os.path.join(project, "publish.json"), "w"), indent=1, ensure_ascii=False)
 
@@ -218,27 +226,40 @@ def draft(project):
     from .render import script_info, export_title
     si = script_info(project)
     s = _saved(project)
-    full = si["full_title"] or export_title(project)
-    base = s.get("title") or full
+    work = si["work"]
+    full = ao3.release_title(work) if work else si["full_title"] or export_title(project)
+    base = s.get("title") or (ao3.release_title(work, SOUNDGASM_TITLE_MAX) if work else full)
     d = {"title": fit_title(soundgasm_text(base), SOUNDGASM_TITLE_MAX),
-         "description": s.get("description") or DESCRIPTION,
-         "body": s.get("body") or BODY,
+         "description": s.get("description") or (PODFIC_DESCRIPTION if work else DESCRIPTION),
+         "body": s.get("body") or (PODFIC_BODY if work else BODY),
          "soundgasm_url": s.get("soundgasm_url"), "uploaded": s.get("uploaded"), "file": s.get("file"),
          "script_offer": s.get("script_offer")}
     d["subreddits"] = s.get("subreddits") or subreddits_for(d["title"])
-    d["reddit_title"] = apply_rules(s.get("reddit_title") or with_fill_tag(full if not s.get("title") else base),
-                                    d["subreddits"])
+    fresh = full if not s.get("title") else base
+    d["reddit_title"] = apply_rules(s.get("reddit_title") or (fresh if work else with_fill_tag(fresh)), d["subreddits"])
     d["script_title"] = full
+    if work:
+        # the subreddits' rules go by the fic's own tags
+        d["script_title"] = " ".join([ao3.full_title(work)] + [f"[{t}]" for t in work["warnings"] + work["tags"]])
+    d["ao3_work"], d["duration"] = work, release_length(project)
+    d.update({k: s.get(k) for k in ("ao3_title", "ao3_summary", "ao3_tags", "ao3_body", "ao3_audio", "ao3_url")})
     d["vars"] = {"title": d["title"], "writer": si["writer"] or "", "script_url": si["url"] or "",
-                 "summary": script_summary(project), "soundgasm": d["soundgasm_url"] or "{soundgasm}",
+                 "summary": work["summary"] if work else script_summary(project),
+                 "work": si["full_title"] or "", "soundgasm": d["soundgasm_url"] or "{soundgasm}",
                  "script_link": d["script_offer"] or si["url"] or ""}
-    wt, wtags = whysper_title_tags(full, si["writer"])
+    wt, wtags = podfic_title_tags(work) if work else whysper_title_tags(full, si["writer"])
     d["whysper_title"] = s.get("whysper_title") or wt
     d["whysper_tags"] = s.get("whysper_tags") or rename_tags(wtags, "whysper")
-    d["whysper_body"] = s.get("whysper_body") or WHYSPER_BODY
+    d["whysper_body"] = s.get("whysper_body") or (podfic_whysper_body(d["whysper_tags"]) if work else WHYSPER_BODY)
     d["whysper_url"] = s.get("whysper_url")
     d["whysper_script"] = s.get("whysper_script")
     return d
+
+
+def release_length(project):
+    """How long the mix is, in seconds, once there is one."""
+    p = os.path.join(project, "build", "render.json")
+    return json.load(open(p)).get("duration") if os.path.exists(p) else None
 
 
 def fill(template, v):
@@ -312,6 +333,24 @@ def whysper_title_tags(full, writer):
             seen.add(t.lower())
             uniq.append(t)
     return name, uniq[:100]
+
+
+def podfic_title_tags(work):
+    """A podfic's Whysper title and tags. The author is credited in the body: a Script:@ credit
+    names a Whysper account, and an AO3 name may be someone else's there."""
+    name = f"{ao3.full_title(work)} by {ao3.writer(work)} (podfic)" if work["authors"] else f"{ao3.full_title(work)} (podfic)"
+    if len(name) > WHYSPER_TITLE_MAX:
+        name = name[:WHYSPER_TITLE_MAX - 1].rstrip(" ,;:-") + "\u2026"
+    sfw = work["rating"] in ("General Audiences", "Teen And Up Audiences")
+    tags = ["SFW" if sfw else "NSFW", "Audio", "Podfic"] + work["fandoms"] + work["relationships"] \
+        + [t for t in work["warnings"] if not re.match(r"(?i)no archive|(creator )?chose not|choose not", t)] \
+        + [t for t in work["tags"] if not ao3.PERMISSION.fullmatch(t)]
+    return name, list({t.lower(): t for t in reversed(tags)}.values())[::-1][:100]
+
+
+def podfic_whysper_body(tags):
+    return "{summary}\n\nPodfic of \u201c{work}\u201d by {writer}: {script_link}" + (
+        "\n\nVoiced by an adult, for adults 18+. This is a work of fiction." if "NSFW" in tags else "")
 
 
 def rename_tags(tags, dest):
@@ -676,7 +715,7 @@ def offer_search_url(d):
     name = re.sub(r"\([^)]*\)", " ", head)
     name = " ".join(soundgasm_text(name).split())
     writer = d["vars"]["writer"]
-    q = (f"author:{writer} " if writer else "") + name
+    q = (f"author:{writer} " if writer and not d.get("ao3_work") else "") + name
     return "https://www.reddit.com/search/?" + urllib.parse.urlencode({"q": q, "type": "posts"})
 
 
