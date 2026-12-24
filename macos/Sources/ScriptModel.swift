@@ -21,6 +21,7 @@ struct ScriptItem: Codable, Identifiable {
     let w0: Int?
     let w1: Int?
     let raw: String?
+    let prose: Bool?          // a fic's line: (…) and […] are read out
 }
 
 struct ScriptDoc: Codable {

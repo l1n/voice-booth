@@ -31,7 +31,7 @@ struct TopBar: View {
             }
             .labelsHidden().frame(width: 190).disabled(m.isBusy)
             Button { m.showImport = true } label: { Image(systemName: "square.and.arrow.down") }
-                .help("Import a script (scriptbin URL or .md file)").disabled(m.isBusy)
+                .help("Import a script (scriptbin or AO3 link, or a file)").disabled(m.isBusy)
             Picker("", selection: $m.pane) {
                 ForEach(Pane.allCases) { Text($0.rawValue).tag($0) }
             }
@@ -118,7 +118,8 @@ func sayText(_ it: ScriptItem, size: Double) -> AttributedString {
         if let c = color { a.foregroundColor = c }
         out += a
     }
-    let pattern = try! NSRegularExpression(pattern: #"\[[^\]]*\]|\([^)]*\)|\*[^*]+\*"#)
+    let pattern = try! NSRegularExpression(pattern: it.prose == true ? #"\[[^\]]*\bSFX\s*:[^\]]*\]|\*[^*]+\*"#
+                                           : #"\[[^\]]*\]|\([^)]*\)|\*[^*]+\*"#)
     let ns = raw as NSString
     var last = 0
     for m in pattern.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
@@ -312,7 +313,13 @@ struct ImportSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Import a script").font(.headline)
-            TextField("scriptbin.works URL, or path to a .md file", text: $url).frame(width: 440)
+            HStack {
+                TextField("scriptbin.works or AO3 link, or path to a file", text: $url)
+                Button("Choose File…") { if let p = m.chooseScriptFile() { url = p } }
+            }
+            .frame(width: 440)
+            Text("For an AO3 work that Booth can't open, use Download ▸ HTML on its page and choose that file. A link to one chapter imports only that chapter.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).frame(width: 440, alignment: .leading)
             TextField("Project name", text: $name)
             HStack {
                 Spacer()

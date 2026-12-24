@@ -7,6 +7,10 @@ Block conventions (from the script's own legend):
 Sounds are either marked ("[sighs, SFX: door opens]") or, in scripts with no SFX: markers,
 named in the stage direction ("[phone starts buzzing]", "[slides closer, rain sfx]"); see sfxroles.py.
 
+Prose (a fic imported for a podfic, see ao3.py) has none of that notation: parentheses, brackets
+and angle brackets are part of the text. Only "[SFX: ...]", which you can add to script.md, is a
+cue, and a line with no words in it (---, * * *) is a scene break.
+
 Output: a list of items, each one of:
   {kind: "say",    id, idx, text, tones:[...], raw}      # performer speaks `text`
   {kind: "gap",    id, idx, raw}                          # listener gap
@@ -14,7 +18,7 @@ Output: a list of items, each one of:
   {kind: "scene",  id, idx, text, raw}                    # scene-only description
 Items keep source order so the booth can walk the script top to bottom.
 """
-import sys, json, re
+import os, sys, json, re
 
 from .sfxroles import IMPLIED_RE
 
@@ -68,7 +72,39 @@ def split_bracket(inner, implied=False):
             (nonverbals if NONVERBAL.search(extra) else scene).append(extra)
     return sfx, nonverbals, scene
 
-def parse(text):
+SFX_CUE = r"\[[^\]]*\bSFX\s*:[^\]]*\]"
+
+def parse_prose(text):
+    items = []
+    for b in re.split(r"\n\s*\n", norm(text)):
+        b = re.sub(r"^#{1,6}\s+", "", b.strip())           # a chapter's heading is read out too
+        if not b:
+            continue
+        idx = len(items)
+        if re.fullmatch(SFX_CUE, b):
+            sfx, nonverbals, scene = split_bracket(b[1:-1].strip())
+            items.append({"kind": "sfx", "cues": sfx, "nonverbals": nonverbals, "scene": "; ".join(scene), "raw": b})
+        elif not re.search(r"\w", b):
+            items.append({"kind": "sfx", "cues": [], "nonverbals": [], "scene": "* * *", "raw": b})
+        else:
+            inline, words = [], []
+            for tok in re.split(f"({SFX_CUE})", b):
+                if re.fullmatch(SFX_CUE, tok):
+                    sfx, nonverbals, scene = split_bracket(tok[1:-1].strip())
+                    inline.append({"at_word": len(words), "cues": sfx, "nonverbals": nonverbals,
+                                   "scene": "; ".join(scene)})
+                    continue
+                # words joined by a dash or an ellipsis are heard as separate words
+                tok = re.sub(r"\s*(\u2014|\u2013|--+)\s*", r" \1 ", tok.replace("*", ""))
+                words += re.sub(r"(\w[?!,]*\.{3,})(?=\w)", r"\1 ", tok).split()
+            items.append({"kind": "say", "text": " ".join(words), "tones": [], "inline": inline,
+                          "prose": True, "raw": b})
+        items[-1].update(idx=idx, id=idx)
+    return items
+
+def parse(text, prose=False):
+    if prose:
+        return parse_prose(text)
     text = norm(text)
     blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
     items = []
@@ -164,9 +200,17 @@ def script_words(items):
         it["w1"] = len(words)
     return words
 
+def is_prose(path):
+    """Whether this script.md is a fic: its project.json says so."""
+    p = os.path.join(os.path.dirname(path), "project.json")
+    if not os.path.exists(p):
+        return False
+    with open(p) as f:
+        return json.load(f).get("kind") == "podfic"
+
 def load(path):
     text = open(path, encoding="utf-8").read()
-    items = parse(text)
+    items = parse(text, prose=is_prose(path))
     words = script_words(items)
     return items, words
 

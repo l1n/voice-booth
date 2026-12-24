@@ -26,6 +26,11 @@ def cmd_new(a):
     print(f"imported -> {p}")
     print(f"  {len(words)} spoken words, {sum(k['kind']=='say' for k in items)} lines, "
           f"{sum(k['kind']=='sfx' for k in items)} sfx/vocal cues")
+    if script.is_prose(os.path.join(p, "script.md")):
+        w = json.load(open(os.path.join(p, "project.json")))["work"]
+        print(f"podfic of \u201c{w['title']}\u201d" + (f", {w['chapter']} only (a /works/... link without "
+              "/chapters/ brings in all of it)" if w.get("chapter") else ""))
+        print("check that the author welcomes podfic: their profile usually says")
     print(f"next: booth rec {a.name}")
 
 
@@ -247,9 +252,48 @@ def _publish_log(p):
     return log
 
 
+def _publish_ao3(a, p, d):
+    """A podfic's AO3 post: note its links, or lay out the New Work form's fields to paste."""
+    from . import ao3, progress, publish
+    if not d["ao3_work"]:
+        raise SystemExit("this project isn't of a work from AO3, so there's no podfic to post there")
+    if a.ao3_audio is not None:
+        if a.ao3_audio and not re.match(r"https://[^\s\"'<>]+$", a.ao3_audio):
+            raise SystemExit("AO3's player needs an https:// link to the audio file")
+        d["ao3_audio"] = a.ao3_audio or None
+        print(f"audio for AO3: {a.ao3_audio or 'none'}")
+    if a.ao3_url is not None:
+        if a.ao3_url and not ao3.parse_url(a.ao3_url):
+            raise SystemExit("that isn't an AO3 work's link (https://archiveofourown.org/works/...)")
+        d["ao3_url"] = a.ao3_url or None
+        print(f"on AO3: {a.ao3_url or 'none'}")
+    if a.ao3_audio is not None or a.ao3_url is not None:
+        publish.save(p, d)
+    if not a.ao3:
+        return
+    post = ao3.post(d)
+    progress.plan(["Preparing audio"])
+    progress.stage("Preparing audio", "MP3, which plays in every browser")
+    print(f"Audio file (for your host): {publish.audio_for(p, fmt='mp3')}")
+    for label, text in ao3.fields(post):
+        if text:
+            print(f"\n{label}:\n  " + text.replace("\n", "\n  "))
+    print("\nWork Text (HTML):\n  " + post["body"].replace("\n", "\n  ") + "\n")
+    for x in post["problems"]:
+        print(("must fix: " if x["blocking"] else "warning: ") + x["message"])
+    if any(x["blocking"] for x in post["problems"]):
+        raise SystemExit("not ready for AO3 yet (booth publish NAME --ao3-audio LINK sets the audio's link)")
+    if _clipboard(post["body"]):
+        print("The work text is on the clipboard: paste it with the editor set to HTML.")
+    print("For Inspired by, tick \u201cThis work is a remix, a translation, a podfic, or was inspired by another work\u201d.")
+    if not a.no_open:
+        subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", ao3.NEW_WORK], check=False)
+    print(f"Once it's posted: booth publish {a.name} --ao3-url LINK")
+
+
 def cmd_publish(a):
     """Upload the master to Soundgasm and open Reddit's submit page (see publish.py)."""
-    from . import progress, publish
+    from . import ao3, progress, publish
     if a.login:
         import getpass
         user = input("Soundgasm username: ").strip()
@@ -295,7 +339,7 @@ def cmd_publish(a):
     d = publish.draft(p) if p else None
     r = publish.rendered(d) if d else None
     if a.json:
-        print(json.dumps(dict(d, rendered=r, reddit_urls=publish.reddit_submit_urls(d), problems=publish.reddit_problems(d),
+        print(json.dumps(dict(d, rendered=r, ao3=ao3.post(d), reddit_urls=publish.reddit_submit_urls(d), problems=publish.reddit_problems(d),
                               offer_search=publish.offer_search_url(d),
                               whysper_problems=publish.whysper_problems(d),
                               whysper_file=publish.whysper_file(p) if os.path.exists(publish.whysper_file(p)) else None,
@@ -334,6 +378,9 @@ def cmd_publish(a):
         d["whysper_url"] = a.whysper_url or None
         publish.save(p, d)
         print(f"on Whysper: {a.whysper_url or 'none'}")
+        return
+    if a.ao3 or a.ao3_audio is not None or a.ao3_url is not None:
+        _publish_ao3(a, p, d)
         return
     if a.whysper_draft:
         # upload the audio and save the post as a draft on Whysper, for you to look over and publish
@@ -379,7 +426,7 @@ def cmd_publish(a):
             publish.save(p, d)
             log(f"whysper: linked the script: {d['whysper_script']}")
             print(f"Linked the writer's script on Whysper: {d['whysper_script']}")
-        else:
+        elif not d["ao3_work"]:
             print("The writer's script isn't on Whysper under that name: link it in the draft if it's there.")
         print("Look it over there (tags, visibility), then publish it.")
         if not a.no_open:
@@ -561,7 +608,7 @@ def cmd_fx_preview(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="booth", description="script-aware recording booth")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("new", help="import a script (scriptbin URL or local file)")
+    s = sub.add_parser("new", help="import a script (scriptbin or AO3 URL, or a local file)")
     s.add_argument("source"); s.add_argument("name"); s.set_defaults(fn=cmd_new)
     s = sub.add_parser("export-script", help="parsed script as JSON (for Booth.app)")
     s.add_argument("name"); s.set_defaults(fn=cmd_export_script)
@@ -599,7 +646,7 @@ def main(argv=None):
     s.add_argument("--artist", help="performer (artist tag)")
     s.add_argument("--start", type=float, help="export only from here (master seconds) ...")
     s.add_argument("--end", type=float, help="... to here")
-    s.add_argument("--genre", default="Audio Roleplay")
+    s.add_argument("--genre", help="genre tag (default Audio Roleplay, or Podfic)")
     s.set_defaults(fn=cmd_export)
     s = sub.add_parser("models", help="download the whisper models (once, about 640 MB)")
     s.set_defaults(fn=cmd_models)
@@ -628,6 +675,9 @@ def main(argv=None):
     s.add_argument("--whysper-draft", action="store_true",
                    help="upload to Whysper and save the post there as a draft (asks first)")
     s.add_argument("--code", metavar="CODE", help="a two-factor code, if Whysper asks for one")
+    s.add_argument("--ao3", action="store_true", help="lay out a podfic's AO3 post and open AO3's New Work page")
+    s.add_argument("--ao3-audio", metavar="URL", help="the direct link to the audio file on your own host, for AO3's player")
+    s.add_argument("--ao3-url", metavar="URL", help="note the AO3 post's link once it's up")
     s.add_argument("--wait", type=float, default=None,
                    help="seconds to wait for Soundgasm to process an upload (default 300 after an upload, 0 for --find)")
     s.add_argument("--no-open", action="store_true", help="print Reddit's URL instead of opening it")

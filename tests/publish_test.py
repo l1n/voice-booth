@@ -397,7 +397,7 @@ def run(**kw):
     a = dict(name="demo2", soundgasm=False, find=False, again=False, yes=True, wait=5, reddit=False,
              login=False, check=False, json=False, no_open=True, offer=None, find_offer=False,
              whysper=False, whysper_url=None, whysper_login=False, whysper_check=False,
-             whysper_draft=False, code=None)
+             whysper_draft=False, code=None, ao3=False, ao3_audio=None, ao3_url=None)
     a.update(kw)
     out = io.StringIO()
     try:

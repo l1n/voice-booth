@@ -712,6 +712,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// A script (.md) or a work saved from AO3 (.html), for the import sheet.
+    func chooseScriptFile() -> String? {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Script"
+        panel.message = "Choose a Markdown script, or a work saved from AO3 with Download ▸ HTML."
+        guard panel.runModal() == .OK, let u = panel.url else { return nil }
+        return u.path
+    }
+
     func importScript(url: String, name: String) {
         let clean = name.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "-")
         guard !url.isEmpty, !clean.isEmpty, phase == .idle else { return }
@@ -719,9 +728,25 @@ final class AppModel: ObservableObject {
         pane = .log
         appendLog("\n$ booth new \(url) \(clean)\n")
         Task {
-            let (code, _, _) = await runBooth(["new", url, clean], capture: false)
+            var src = url, staged: URL?
+            if BoothPaths.sandboxed && !url.contains("://") {
+                // the app may read what you picked; its tools only reach the library, so stage a copy
+                let from = URL(fileURLWithPath: (url as NSString).expandingTildeInPath)
+                let to = BoothPaths.current.staging("inbox").appendingPathComponent(from.lastPathComponent)
+                try? FileManager.default.removeItem(at: to)
+                do { try FileManager.default.copyItem(at: from, to: to) } catch {
+                    phase = .idle
+                    alert = "Couldn't read \(from.lastPathComponent): \(error.localizedDescription)"
+                    return
+                }
+                src = to.path
+                staged = to
+            }
+            let (code, _, err) = await runBooth(["new", src, clean], capture: false)
+            if let staged { try? FileManager.default.removeItem(at: staged) }
             phase = .idle
             refreshProjects()
+            if code != 0 { alert = "Couldn't import that.\n" + err.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400) }
             if code == 0 { project = clean; pane = .script; showFlash("Created project \(clean)") }
         }
     }
